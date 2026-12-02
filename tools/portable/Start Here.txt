@@ -1,0 +1,24 @@
+AUTO CONTENT PORTABLE
+Windows 10 or 11, x64
+
+1. Extract the complete ZIP to a writable folder on a local drive.
+2. Double-click Auto Content.exe beside the App folder. The first launch downloads and verifies FFmpeg and PyAV (~138 MB) and analysis libraries from PyPI (~64 MB).
+3. Choose whether to install the free Auto Lyric Generator (~1.62 GB). If you skip it, Generate lyrics offers the download again. Auto Content reuses a verified model from Data\models\whisper.
+
+If Microsoft Edge WebView2 Runtime is missing, install the Evergreen Runtime from Microsoft:
+https://developer.microsoft.com/microsoft-edge/webview2/#download-section
+
+If setup asks for the x64 Microsoft Visual C++ Redistributable, get version 14.51.36247.0 or newer directly from Microsoft.
+https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist?view=msvc-170
+
+After setup, editing, transcription, preview, and export work offline. Close the app to stop its local engine and workers.
+
+The editor keeps the active draft and its other versions in Data and reopens the active draft paused. Saved song sections, looks, and Batch Review drafts also belong to this portable copy.
+
+When you close with unsaved project changes, choose Save Project, Don't Save, or Cancel. Don't Save leaves the local recovery draft available.
+
+Export MP4 opens Save As to set the filename and folder. Batch exports go to Data\outputs. Close the app before copying the entire portable folder to another PC. Media inside the folder follows it. Copy external songs and footage separately and relink the originals if their paths change. Install any fonts used by your looks on the destination PC.
+
+For an update, extract the new ZIP to a fresh folder. Close the old editor and copy Data into the new folder. If upgrading from a package that opened with a CMD file, copy its old data folder as Data and copy its models folder inside Data. You can reuse downloaded media-tools and native-tools by copying them inside the new App folder. Keep media inside the portable folder at the same relative paths, or relink after opening.
+
+Third-party package notices are included alongside the bundled runtime and summarized in App\Third Party Notices.txt. The first-time downloads are kept in the portable folder.

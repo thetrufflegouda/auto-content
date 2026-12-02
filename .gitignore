@@ -1,0 +1,16 @@
+# Private inputs and machine-local application state
+/.local/
+/data/
+/media/
+/models/
+/outputs/
+/.env
+/.env.*
+!/.env.example
+
+# Build and dependency caches
+/.venv/
+/node_modules/
+/dist/
+__pycache__/
+*.py[cod]

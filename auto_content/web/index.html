@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Auto Content</title>
+  <link rel="icon" href="/app-icon.ico" sizes="any">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/batch-review.css">
+  <link rel="stylesheet" href="/look-picker.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="brand">
+      <span class="waveform-icon" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+      <span class="app-name">Auto Content</span>
+      <div class="project-controls" id="project-controls" role="group" aria-label="Project file" hidden>
+        <button type="button" id="project-open" title="Open project" aria-keyshortcuts="Control+O Meta+O">Open project</button>
+        <button type="button" id="project-save" title="Save project" aria-keyshortcuts="Control+S Control+Shift+S Meta+S Meta+Shift+S">Save project</button>
+      </div>
+    </div>
+    <div class="app-notices">
+      <p id="lyric-timeline-state" role="status" hidden></p>
+      <p id="status" role="status" hidden></p>
+      <div class="draft-recovery" id="draft-recovery" hidden>
+        <p id="draft-recovery-note" role="status"></p>
+        <button type="button" id="draft-new" title="Start over with a blank working edit" hidden>New edit</button>
+      </div>
+    </div>
+    <div class="app-state">
+      <p id="draft-status" class="help" role="status" hidden></p>
+      <button type="button" id="skin-open" aria-haspopup="dialog" aria-controls="skin-dialog">Change Skin</button>
+      <p class="engine" id="engine-state" role="status"><span></span>Local engine</p>
+    </div>
+  </header>
+  <main class="editor-shell">
+    <section class="source-bar panel" id="source-bar" aria-label="Project sources">
+      <div class="section-picker">
+        <label for="section-select">Song section</label>
+        <div class="path-row">
+          <select id="section-select" form="setup"><option value="">New section</option></select>
+          <button type="button" id="section-new" form="setup" aria-label="New song section">New</button>
+          <button type="button" id="section-rename" form="setup" aria-label="Rename selected song section">Rename</button>
+          <button type="button" id="section-delete" form="setup" aria-label="Delete selected song section">Delete</button>
+        </div>
+      </div>
+      <div class="source-field" id="song-drop">
+        <label for="audio">Song</label>
+        <div class="path-row"><input id="audio" form="setup" required placeholder="Drop a song or paste its path" autocomplete="off" spellcheck="false"><button type="button" data-pick="audio" form="setup">Browse</button></div>
+      </div>
+      <div class="source-field footage-field">
+        <label for="footage">Footage</label>
+        <div class="path-row"><input id="footage" form="setup" required placeholder="Choose clips or a folder" autocomplete="off" spellcheck="false"><button type="button" data-pick="footage" form="setup">Clips</button><button type="button" data-pick="folder" form="setup">Folder</button></div>
+      </div>
+    </section>
+
+    <div class="editor-workspace">
+      <section class="panel preview" aria-labelledby="preview-title">
+        <div class="preview-toolbar">
+          <h1 id="preview-title">Preview</h1>
+          <div class="preview-tools">
+            <fieldset class="segmented-control" id="guide-setting" aria-label="Platform guide">
+              <input type="radio" name="platform-guide" id="guide-instagram" value="instagram" aria-describedby="guide-instagram-note" checked>
+              <label for="guide-instagram">Instagram</label>
+              <input type="radio" name="platform-guide" id="guide-tiktok" value="tiktok" aria-describedby="guide-tiktok-note">
+              <label for="guide-tiktok">TikTok</label>
+              <input type="radio" name="platform-guide" id="guide-off" value="off">
+              <label for="guide-off">Off</label>
+            </fieldset>
+            <button type="button" id="audition-look" aria-pressed="false">Preview look</button>
+            <button type="button" id="box-reset" hidden>Reset box</button>
+            <button type="button" id="edit-box" aria-pressed="false">Edit lyric box</button>
+          </div>
+        </div>
+        <div class="preview-stage">
+          <div class="preview-frame vertical" id="preview-frame">
+            <div id="clip-preview" aria-hidden="true" hidden></div>
+            <canvas id="live-lyrics" aria-hidden="true" hidden></canvas>
+            <canvas id="lyric-box-sample" aria-hidden="true" hidden></canvas>
+            <canvas id="guide-overlay" class="guide-overlay" width="1080" height="1920" aria-hidden="true" hidden></canvas>
+            <div id="lyric-box-overlay" hidden>
+              <div class="snap-axis snap-vertical" id="snap-x" hidden aria-hidden="true"></div>
+              <div class="snap-axis snap-horizontal" id="snap-y" hidden aria-hidden="true"></div>
+              <div id="lyric-drag-box" role="group" tabindex="0" aria-label="Lyric box. Drag or use the arrow keys to move it.">
+                <button class="lyric-box-resize" data-resize-corner="nw" type="button" aria-label="Resize lyric box from top left."></button>
+                <button class="lyric-box-resize" data-resize-corner="ne" type="button" aria-label="Resize lyric box from top right."></button>
+                <button class="lyric-box-resize" data-resize-corner="sw" type="button" aria-label="Resize lyric box from bottom left."></button>
+                <button class="lyric-box-resize" data-resize-corner="se" type="button" aria-label="Resize lyric box from bottom right."></button>
+              </div>
+            </div>
+            <p class="preview-note preview-status" id="preview-note" role="status" hidden></p>
+          </div>
+        </div>
+        <div class="preview-footer">
+          <p class="preview-note preview-guide-note" id="guide-instagram-note" title="The iPhone viewport fills the height. The export includes the shaded sides." hidden>9:16 export · iPhone crop</p>
+          <p class="preview-note preview-guide-note" id="guide-tiktok-note" title="Crop estimated from the TikTok iPhone video area. The export includes the shaded sides." hidden>9:16 export · TikTok crop estimate</p>
+          <div class="output-actions" id="output-actions" hidden>
+            <button type="button" id="reveal" hidden>Show in folder</button>
+            <a class="button" id="download" download>Save MP4</a>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel inspector" aria-labelledby="inspector-title">
+        <h2 id="inspector-title" class="visually-hidden">Inspector</h2>
+        <div class="inspector-scroll">
+          <form class="setup" id="setup" novalidate>
+            <details class="inspector-pane" id="inspector-style" open>
+              <summary>Style</summary>
+              <div class="inspector-pane-body">
+                <div class="word-style-scope" id="word-style-scope" hidden>
+                  <span id="word-style-label" aria-live="polite">Word style</span>
+                  <button type="button" id="word-style-project">Edit project style</button>
+                </div>
+                <label id="look-label" for="template-select" data-project-style>Look preset</label>
+                <div class="template-row" data-project-style>
+                  <button type="button" id="template-select" aria-haspopup="dialog" aria-controls="look-picker"
+                    aria-labelledby="look-label look-selected-name"><span id="look-selected-name">Chorus cut</span></button>
+                  <button type="button" id="open-save">Save look</button>
+                </div>
+                <div class="style-tabs" role="tablist" aria-label="Style controls">
+                  <button type="button" role="tab" id="style-type-tab" aria-selected="true" aria-controls="style-type">Type</button>
+                  <button type="button" role="tab" id="style-effects-tab" aria-selected="false" aria-controls="style-effects" tabindex="-1">Effects</button>
+                  <button type="button" role="tab" id="style-motion-tab" aria-selected="false" aria-controls="style-motion" tabindex="-1">Motion</button>
+                  <button type="button" role="tab" id="style-frame-tab" aria-selected="false" aria-controls="style-frame" tabindex="-1" data-project-style>Frame</button>
+                </div>
+                <section class="template-fields" id="style-type" role="tabpanel" aria-labelledby="style-type-tab">
+                  <div class="style-full">
+                    <label for="font">Font</label>
+                    <div class="template-row"><select id="font"><option value="default">Default</option></select><button type="button" id="font-browser-open" aria-haspopup="dialog">Find font</button></div>
+                  </div>
+                  <label>Case<select id="letterCase"><option value="original">As typed</option><option value="lowercase">lowercase</option><option value="uppercase">UPPERCASE</option></select></label>
+                  <label>Fill<input id="accent" type="color" value="#f5f7fa"></label>
+                  <label data-project-style>Paragraph<select id="layout"><option value="justify">Block spacing</option><option value="center">Centered</option><option value="left">Left-aligned</option><option value="right">Right-aligned</option></select></label>
+                  <label data-project-style>Anchor<select id="position"><option value="top">Top</option><option value="middle">Middle</option><option value="bottom">Bottom</option></select></label>
+                  <label>Size (%)<input id="textSize" type="number" min="0" step="5" value="100"></label>
+                  <label data-project-style>Line spacing<input id="lineSpacing" type="number" min="0" step="0.05" value="1.25" aria-label="Line spacing multiplier"></label>
+                  <details class="style-more style-full">
+                    <summary>Letter spacing and stretch</summary>
+                    <div class="template-fields">
+                      <label>Tracking (em)<input id="textTracking" type="number" step="0.01" value="0"></label>
+                      <label>Width (%)<input id="textStretchX" type="number" min="0" step="5" value="100"></label>
+                      <label>Height (%)<input id="textStretchY" type="number" min="0" step="5" value="100"></label>
+                    </div>
+                  </details>
+                </section>
+                <section class="style-groups" id="style-effects" role="tabpanel" aria-labelledby="style-effects-tab" hidden>
+                  <fieldset class="template-fields"><legend>Outline</legend>
+                    <div class="caption-effect-slider">
+                      <label for="textOutline">Width</label><output for="textOutline" aria-hidden="true"></output>
+                      <input id="textOutline" type="range" min="0" max="12" step="any" value="4" data-effect-unit="%">
+                    </div>
+                    <label>Color<input id="textOutlineColor" type="color" value="#000000"></label>
+                  </fieldset>
+                  <fieldset class="template-fields"><legend>Shadow</legend>
+                    <div class="caption-effect-slider">
+                      <label for="textShadow">Offset</label><output for="textShadow" aria-hidden="true"></output>
+                      <input id="textShadow" type="range" min="0" max="18" step="any" value="2" data-effect-unit="%">
+                    </div>
+                    <div class="caption-effect-slider">
+                      <label for="textShadowAngle">Direction</label><output for="textShadowAngle" aria-hidden="true"></output>
+                      <input id="textShadowAngle" type="range" min="0" max="359" step="any" value="45" data-effect-unit="°">
+                    </div>
+                    <div class="caption-effect-slider">
+                      <label for="textShadowSoftness">Softness</label><output for="textShadowSoftness" aria-hidden="true"></output>
+                      <input id="textShadowSoftness" type="range" min="0" max="20" step="any" value="4" data-effect-unit="%">
+                    </div>
+                    <label>Color<input id="textShadowColor" type="color" value="#000000"></label>
+                  </fieldset>
+                  <fieldset class="template-fields"><legend>Glow</legend>
+                    <div class="caption-effect-slider">
+                      <label for="textGlow">Radius</label><output for="textGlow" aria-hidden="true"></output>
+                      <input id="textGlow" type="range" min="0" max="20" step="any" value="0" data-effect-unit="%">
+                    </div>
+                    <label>Color<input id="textGlowColor" type="color" value="#f5f7fa"></label>
+                  </fieldset>
+                  <fieldset class="template-fields"><legend>Texture</legend>
+                    <div class="caption-effect-slider">
+                      <label for="textBlur">Blur</label><output for="textBlur" aria-hidden="true"></output>
+                      <input id="textBlur" type="range" min="0" max="100" step="1" value="0" data-effect-unit="%">
+                    </div>
+                    <div class="caption-effect-slider">
+                      <label for="textGrain">Grain</label><output for="textGrain" aria-hidden="true"></output>
+                      <input id="textGrain" type="range" min="0" max="100" step="1" value="0" data-effect-unit="%">
+                    </div>
+                  </fieldset>
+                </section>
+                <section class="template-fields" id="style-motion" role="tabpanel" aria-labelledby="style-motion-tab" hidden>
+                  <label class="style-full" data-project-style>Lyrics<select id="captions"><option value="reveal">Build word by word</option><option value="single">Single word</option><option value="karaoke">Karaoke highlight</option><option value="plain">Whole line</option><option value="off">Off</option></select></label>
+                  <label>Entrance<select id="textMotion"><option value="none">None</option><option value="fade">Fade</option><option value="pop">Pop</option><option value="slide">Slide</option><option value="blur">Blur in</option></select></label>
+                  <label>Duration (s)<input id="textMotionDuration" type="number" min="0" step="0.01" value="0.22"></label>
+                </section>
+                <section class="template-fields" id="style-frame" role="tabpanel" aria-labelledby="style-frame-tab" hidden>
+                  <fieldset id="footage-look" class="footage-look style-full">
+                    <legend>Footage look</legend>
+                    <div class="footage-presets">
+                      <button type="button" data-footage-preset="natural" aria-pressed="true">Natural</button>
+                      <button type="button" data-footage-preset="cinema" aria-pressed="false">Cinema</button>
+                      <button type="button" data-footage-preset="golden" aria-pressed="false">Golden</button>
+                      <button type="button" data-footage-preset="blue" aria-pressed="false">Blue hour</button>
+                      <button type="button" data-footage-preset="silver" aria-pressed="false">Silver</button>
+                      <button type="button" data-footage-preset="haze" aria-pressed="false">Soft film</button>
+                    </div>
+                    <details class="style-more">
+                      <summary>Fine-tune footage</summary>
+                      <div class="footage-adjustments">
+                        <div><label for="footage-exposure">Exposure</label><output for="footage-exposure" aria-hidden="true"></output><input type="range" id="footage-exposure" data-footage-value="exposure" min="-1" max="1" step="0.05" value="0"></div>
+                        <div><label for="footage-contrast">Contrast</label><output for="footage-contrast" aria-hidden="true"></output><input type="range" id="footage-contrast" data-footage-value="contrast" min="-100" max="100" step="1" value="0"></div>
+                        <div><label for="footage-saturation">Saturation</label><output for="footage-saturation" aria-hidden="true"></output><input type="range" id="footage-saturation" data-footage-value="saturation" min="-100" max="100" step="1" value="0"></div>
+                        <div><label for="footage-warmth">Warmth</label><output for="footage-warmth" aria-hidden="true"></output><input type="range" id="footage-warmth" data-footage-value="warmth" min="-100" max="100" step="1" value="0"></div>
+                        <div><label for="footage-blur">Blur</label><output for="footage-blur" aria-hidden="true"></output><input type="range" id="footage-blur" data-footage-value="blur" min="0" max="100" step="1" value="0"></div>
+                        <div><label for="footage-grain">Grain</label><output for="footage-grain" aria-hidden="true"></output><input type="range" id="footage-grain" data-footage-value="grain" min="0" max="100" step="1" value="0"></div>
+                        <div><label for="footage-vignette">Vignette</label><output for="footage-vignette" aria-hidden="true"></output><input type="range" id="footage-vignette" data-footage-value="vignette" min="0" max="100" step="1" value="0"></div>
+                      </div>
+                    </details>
+                  </fieldset>
+                  <label>Aspect ratio<select id="aspect"><option value="9:16">9:16 · Vertical</option><option value="1:1">1:1 · Square</option><option value="16:9">16:9 · Wide</option></select></label>
+                  <label>Framing<select id="framing"><option value="fill">Fill frame</option><option value="fit">Fit footage</option></select></label>
+                </section>
+              </div>
+            </details>
+          </form>
+          <ul id="warnings" class="warnings" hidden></ul>
+
+          <div class="review" id="review">
+            <details class="inspector-pane" id="inspector-lyrics">
+              <summary>Lyrics</summary>
+              <div class="inspector-pane-body">
+                <section class="lyrics-source" id="lyrics-source" aria-labelledby="lyrics-source-title">
+                  <div class="section-head">
+                    <h3 id="lyrics-source-title">Lyric source</h3>
+                    <select id="lyrics-mode" form="setup" aria-label="Lyric source"><option value="auto">Auto</option><option value="paste">Paste lyrics</option></select>
+                  </div>
+                  <div id="lyrics-paste" hidden>
+                    <fieldset class="segmented-control" aria-label="Pasted lyrics cover">
+                      <input type="radio" name="lyrics-scope" id="lyrics-scope-song" value="song" form="setup" checked>
+                      <label for="lyrics-scope-song">Entire song</label>
+                      <input type="radio" name="lyrics-scope" id="lyrics-scope-excerpt" value="excerpt" form="setup">
+                      <label for="lyrics-scope-excerpt">This excerpt</label>
+                    </fieldset>
+                    <label><span id="lyrics-paste-label">Song lyrics</span><textarea id="lyrics-text" form="setup" rows="5" maxlength="30000" aria-describedby="lyrics-paste-help" placeholder="One line per caption block."></textarea></label>
+                    <p class="help" id="lyrics-paste-help">Paste the full song. Auto Content finds the lines inside In and Out.</p>
+                  </div>
+                  <details class="style-more" id="vocal-source">
+                    <summary>Use a vocal stem</summary>
+                    <label for="vocal-audio">Vocal file</label>
+                    <div class="path-row"><input id="vocal-audio" form="setup" placeholder="Paste the stem’s local path" autocomplete="off" spellcheck="false"><button type="button" data-pick="audio" data-target="vocal-audio" form="setup">Browse</button></div>
+                    <p class="help">Use a full-length vocal stem exported from the same start as the mix.</p>
+                  </details>
+                </section>
+                <div class="review-actions">
+                  <button type="button" id="download-srt" disabled>Download SRT</button>
+                </div>
+                <p class="help" id="lyrics-note">Set In and Out on the waveform, then generate lyrics.</p>
+                <div class="word-entry">
+                  <label for="new-lyric-text">New lyric</label>
+                  <input id="new-lyric-text" type="text" maxlength="120" autocomplete="off">
+                  <button type="button" id="add-word">Add at playhead</button>
+                </div>
+                <p id="word-notice" class="status" role="status" hidden></p>
+                <div class="table-scroll">
+                  <table class="word-table" aria-label="Editable timed lyrics">
+                    <thead class="visually-hidden">
+                      <tr>
+                        <th scope="col">Line</th>
+                        <th scope="col">Word</th>
+                        <th scope="col">Start (s)</th>
+                        <th scope="col">End (s)</th>
+                        <th scope="col">Timing</th>
+                        <th scope="col" aria-label="Word actions">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="words"></tbody>
+                  </table>
+                </div>
+                <div class="lyrics-actions">
+                  <p id="review-info" aria-live="polite" hidden></p>
+                  <div class="review-actions lyric-line-actions" role="group" aria-label="Lyric grouping and timing">
+                    <button type="button" id="lyric-join-previous" title="Move the selected word above when it starts a line" disabled>Join previous line</button>
+                    <button type="button" id="lyric-separate" title="Give the selected word its own line" disabled>Separate</button>
+                    <button type="button" id="lyric-join-next" title="Move the selected word below when it ends a line" disabled>Join next line</button>
+                    <button type="button" id="save-timing" hidden>Save section</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+          <details class="inspector-pane" id="inspector-clips">
+            <summary>Clips</summary>
+            <div class="inspector-pane-body clips-drop" id="clips-drop">
+              <div class="clips-actions">
+                <button type="button" id="clips-add">Add clips</button>
+                <span class="clips-hint">Drop footage here</span>
+              </div>
+              <p class="clips-status status" id="clips-status" role="status" hidden></p>
+              <ul class="clips-grid" id="clips-list" role="list" aria-label="Loaded clips" hidden></ul>
+            </div>
+          </details>
+        </div>
+      </aside>
+    </div>
+
+    <section class="panel lyric-timeline" id="lyric-timeline" aria-labelledby="lyric-timeline-title">
+      <h2 id="lyric-timeline-title" class="visually-hidden">Timeline</h2>
+      <div class="lyric-timeline-toolbar">
+        <div class="lyric-timeline-controls">
+          <button type="button" id="lyric-timeline-play" aria-keyshortcuts="Space" title="Play or pause (Space)" disabled>Play excerpt</button>
+          <button type="button" id="lyric-timeline-loop" aria-pressed="false" disabled>Loop</button>
+          <select id="lyric-timeline-speed" aria-label="Playback speed" disabled><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option></select>
+          <button type="button" id="lyric-timeline-snap" aria-pressed="true" title="Snap clip and excerpt edges to beats. Hold Alt to bypass snapping.">Snap to beats</button>
+          <label for="lyric-timeline-zoom" class="visually-hidden">Timeline zoom</label>
+          <input type="range" id="lyric-timeline-zoom" min="0" max="0" step="1" value="0">
+          <output id="lyric-timeline-zoom-label" for="lyric-timeline-zoom">1×</output>
+          <button type="button" id="lyric-timeline-fit" title="Zoom to the In and Out range" disabled>Fit range</button>
+        </div>
+        <div class="lyric-timeline-controls timeline-generation" role="group" aria-label="Generate from timeline range">
+          <select id="cut-rhythm" form="setup" aria-label="Cut rhythm">
+            <option value="adaptive">Music-aware</option>
+            <option value="1">Every beat</option>
+            <option value="2">Every 2 beats</option>
+            <option value="4">Every 4 beats</option>
+            <option value="8">Every 8 beats</option>
+          </select>
+          <div class="lyric-timeline-controls">
+            <button type="button" id="time-lyrics" form="setup" disabled>Generate lyrics</button>
+            <button type="submit" id="analyze" form="setup" disabled>Generate video</button>
+          </div>
+        </div>
+        <div class="lyric-timeline-controls clip-tools" id="clip-tools" role="group" aria-label="Clip tools" hidden>
+          <button type="button" data-clip-tool="reorder" aria-pressed="true" aria-keyshortcuts="V" title="Move: drag a clip to reorder it (V)">Move</button>
+          <button type="button" data-clip-tool="roll" aria-pressed="false" aria-keyshortcuts="N" title="Roll: move a shared cut point (N)">Roll</button>
+          <button type="button" data-clip-tool="slip" aria-pressed="false" aria-keyshortcuts="Y" title="Slip: change a clip’s source in and out (Y)">Slip</button>
+          <button type="button" data-clip-tool="slide" aria-pressed="false" aria-keyshortcuts="U" title="Slide: move a clip and adjust both neighbors (U)">Slide</button>
+          <button type="button" id="clip-split" aria-label="Split at playhead" aria-keyshortcuts="S" title="Split the shot at the playhead (S)" disabled>Split</button>
+          <button type="button" id="clip-delete" aria-label="Delete selected shot" aria-keyshortcuts="Delete" title="Delete the selected shot and leave a gap (Delete)" disabled>Delete</button>
+          <select id="clip-replace" aria-label="Replace selected shot" disabled><option value="" disabled selected>Replace shot</option></select>
+        </div>
+      </div>
+      <div class="lyric-timeline-viewport" id="lyric-timeline-viewport" role="region" aria-label="Clips, song waveform and timed words" aria-describedby="lyric-timeline-help" tabindex="0">
+        <div class="lyric-timeline-track" id="lyric-timeline-track"></div>
+      </div>
+      <div class="timeline-footer">
+        <div class="time-fields" role="group" aria-label="Timeline range">
+          <label>Start (s)<input id="start" form="setup" type="number" value="0" min="0" step="any" required></label>
+          <label>End (s)<input id="end" form="setup" type="number" value="20" min="0" step="any" required></label>
+          <label>Duration (s)<input id="duration" form="setup" type="number" value="20" min="1" max="120" step="any" readonly></label>
+        </div>
+        <div class="timeline-history lyric-timeline-controls" role="group" aria-label="Edit history">
+          <button type="button" id="undo-edit" aria-keyshortcuts="Control+Z Meta+Z" title="Undo (Ctrl+Z)" disabled>Undo</button>
+          <button type="button" id="redo-edit" aria-keyshortcuts="Control+Shift+Z Control+Y Meta+Shift+Z" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
+        </div>
+        <p class="help visually-hidden" id="lyric-timeline-help">Drag clips to reorder them or drag a cut to roll it. Click the waveform to seek, scroll anywhere over the timeline to zoom, or press Enter to return to In.</p>
+        <div class="timeline-delivery-actions" role="group" aria-label="Video drafts and export">
+          <button type="button" id="versions-open">Add/Change Versions</button>
+          <button type="button" class="primary small" id="render" hidden>Export MP4</button>
+        </div>
+      </div>
+      <p class="status" id="lyric-timeline-notice" role="status" hidden></p>
+      <audio id="song-audio" preload="metadata" hidden></audio>
+    </section>
+  </main>
+  <dialog id="versions-panel" aria-labelledby="versions-title">
+    <div class="section-head">
+      <h2 id="versions-title">Versions</h2>
+      <button type="button" id="versions-close">Close</button>
+    </div>
+    <ol id="versions-list"></ol>
+    <p class="status" id="versions-status" role="status" hidden></p>
+    <div class="versions-actions">
+      <button type="button" id="versions-add">Add Draft</button>
+      <button type="button" id="batch-open" hidden>Batch review</button>
+    </div>
+  </dialog>
+  <dialog id="batch-panel" aria-labelledby="batch-title" hidden>
+    <div class="section-head">
+      <h2 id="batch-title">Batch review</h2>
+      <button type="button" id="batch-close">Close</button>
+    </div>
+    <p class="help">Compare footage and looks against the saved lyric and cut timing.</p>
+    <form id="batch-form">
+      <ol id="batch-variants"></ol>
+      <div class="review-actions">
+        <button type="button" id="add-variant">Add version</button>
+        <button type="submit" id="render-batch" class="primary small">Export selected</button>
+      </div>
+      <p id="batch-notice" class="status" role="status" hidden></p>
+    </form>
+  </dialog>
+  <dialog id="section-dialog" aria-labelledby="section-dialog-title">
+    <form id="section-form">
+      <div class="section-head"><h2 id="section-dialog-title">Save section</h2><button type="button" id="cancel-section">Close</button></div>
+      <label>Section name<input id="section-name" required maxlength="120" autocomplete="off"></label>
+      <p id="section-notice" class="status" role="status" hidden></p>
+      <button type="submit" class="primary" id="confirm-section">Save section</button>
+    </form>
+  </dialog>
+  <dialog id="look-picker" aria-labelledby="look-picker-title">
+    <header><h2 id="look-picker-title">Choose a look</h2></header>
+    <div id="look-picker-groups"></div>
+    <div class="look-picker-actions">
+      <button type="button" id="look-picker-cancel">Cancel</button>
+      <button type="button" class="primary" id="look-picker-apply">Apply</button>
+    </div>
+  </dialog>
+  <dialog id="save-dialog">
+    <form id="template-form">
+      <div class="section-head"><h2>Save look</h2><button type="button" id="cancel-save" aria-label="Close">Close</button></div>
+      <label>Look name<input id="template-name" type="text" required maxlength="60" autocomplete="off"></label>
+      <p id="template-notice" class="status" role="status" hidden></p>
+      <button type="submit" class="primary" id="save-template">Save look</button>
+    </form>
+  </dialog>
+  <dialog id="lyric-model-dialog" aria-labelledby="lyric-model-title" aria-describedby="lyric-model-description">
+    <h2 id="lyric-model-title">Install Auto Lyric Generator?</h2>
+    <p id="lyric-model-description">Download the free local model once (about 1.62 GB). Your audio stays on this computer.</p>
+    <form method="dialog" class="look-picker-actions">
+      <button value="later" autofocus>Not now</button>
+      <button value="install" class="primary">Install</button>
+    </form>
+  </dialog>
+  <dialog id="skin-dialog" aria-labelledby="skin-dialog-title">
+    <div class="section-head">
+      <h2 id="skin-dialog-title">Change Skin</h2>
+      <button type="button" id="skin-close">Close</button>
+    </div>
+    <div class="skin-options">
+      <button type="button" data-choose-skin="original" aria-pressed="false"><span class="skin-swatch" data-skin="original" aria-hidden="true"></span>Original</button>
+      <button type="button" data-choose-skin="olive" aria-pressed="false"><span class="skin-swatch" data-skin="olive" aria-hidden="true"></span>Olive &amp; Coral</button>
+      <button type="button" data-choose-skin="blue" aria-pressed="true"><span class="skin-swatch" data-skin="blue" aria-hidden="true"></span>Charcoal Blue</button>
+      <button type="button" data-choose-skin="graphite" aria-pressed="false"><span class="skin-swatch" data-skin="graphite" aria-hidden="true"></span>Graphite</button>
+    </div>
+    <p class="status" id="skin-notice" role="status" hidden></p>
+  </dialog>
+  <dialog id="font-browser" aria-labelledby="font-browser-title">
+    <div class="section-head"><h2 id="font-browser-title">Installed fonts</h2><button type="button" id="font-browser-close">Close</button></div>
+    <label class="font-search-label">Search by family name<input id="font-search" type="search" autocomplete="off"></label>
+    <p class="help" id="font-search-status" role="status"></p>
+    <div id="font-matches" class="font-matches" aria-label="Matching font families"></div>
+  </dialog>
+</body>
+</html>
