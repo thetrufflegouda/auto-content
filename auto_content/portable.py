@@ -402,7 +402,7 @@ def _editor_paths(root, data_dir, model_dir, installed):
 
 
 def launch(root: Path, bin_dir: Path, *, headless=False, installed=False,
-           data_dir=None, model_dir=None, port=None) -> int:
+           data_dir=None, model_dir=None, port=None, project=None) -> int:
     executable = Path(sys.executable)
     if not headless:
         executable = executable.with_name("pythonw.exe")
@@ -414,6 +414,8 @@ def launch(root: Path, bin_dir: Path, *, headless=False, installed=False,
     environment = _tool_env(bin_dir)
     if port is not None:
         command.extend(("--port", str(port)))
+    if project is not None:
+        command.extend(("--project", str(project.absolute())))
     if headless:
         command.append("--headless")
     if installed:
@@ -442,6 +444,68 @@ def _setup_error(message, *, installed, headless):
         print(message, file=sys.stderr)
 
 
+def _stale_project_handler(command, executable):
+    # Repair the conventional Open With command when an older local copy was moved.
+    match = re.fullmatch(r'"([^"]+)"\s+"%1"', command)
+    if not match:
+        return False
+    previous = Path(match[1])
+    if (not previous.is_absolute() or len(previous.drive) != 2
+            or previous.name.casefold() != executable.name.casefold()
+            or ctypes.windll.kernel32.GetDriveTypeW(previous.anchor) != 3):  # DRIVE_FIXED
+        return False
+    try:
+        previous.stat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _register_project_association(executable):
+    import winreg
+
+    classes = "Software\\Classes\\"
+    extension = ".acproject"
+    progid = "AutoContent.Project"
+    application = rf"Applications\{executable.name}\shell\open\command"
+    command = f'"{executable}" "%1"'
+    changed = False
+
+    def get_value(hive, key, name=""):
+        try:
+            with winreg.OpenKey(hive, key) as registration:
+                return winreg.QueryValueEx(registration, name)
+        except FileNotFoundError:
+            return None
+
+    def set_value(key, name, value):
+        nonlocal changed
+        key = classes + key
+        if get_value(winreg.HKEY_CURRENT_USER, key, name) != (value, winreg.REG_SZ):
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key) as registration:
+                winreg.SetValueEx(registration, name, 0, winreg.REG_SZ, value)
+                changed = True
+
+    try:
+        if not executable.is_file():
+            return
+        default = get_value(winreg.HKEY_CLASSES_ROOT, extension)
+        set_value(progid, "", "Auto Content Project")
+        set_value(progid + r"\DefaultIcon", "", f'"{executable}",0')
+        set_value(progid + r"\shell\open\command", "", command)
+        set_value(extension + r"\OpenWithProgids", progid, "")
+        legacy = get_value(winreg.HKEY_CLASSES_ROOT, application)
+        if legacy is None or (legacy[1] == winreg.REG_SZ and _stale_project_handler(legacy[0], executable)):
+            set_value(application, "", command)
+        # Explorer manages UserChoice. Supply a fallback only for an unclaimed extension.
+        if default in (None, ("", winreg.REG_SZ)):
+            set_value(extension, "", progid)
+    except OSError:
+        pass  # Association registration is optional when Windows blocks registry access.
+    if changed:
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)  # SHCNE_ASSOCCHANGED
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Run Auto Content Portable.")
     parser.add_argument("action", choices=("open", "setup-lyrics"))
@@ -450,7 +514,13 @@ def main(argv=None) -> int:
     parser.add_argument("--data-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--model-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--project", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.project is not None:
+        if args.action != "open":
+            parser.error("Use a project path only when opening the editor.")
+        if args.headless and args.data_dir is None:
+            parser.error("A headless project open requires an explicit --data-dir.")
     root = Path(__file__).resolve().parents[1]
     if os.name != "nt" or not (root / ".runtime" / "pythonw.exe").is_file():
         _setup_error("Open the extracted Windows portable folder.",
@@ -488,8 +558,11 @@ def main(argv=None) -> int:
         else:
             prepare_native_wheels(root)
             bin_dir = prepare_media(media)
+        if (args.installed and not args.headless and args.data_dir is None
+                and args.model_dir is None and args.port is None):
+            _register_project_association(root.parent / "Auto Content.exe")
         return launch(root, bin_dir, headless=args.headless, installed=args.installed,
-                      data_dir=args.data_dir, model_dir=args.model_dir, port=args.port)
+                      data_dir=args.data_dir, model_dir=args.model_dir, port=args.port, project=args.project)
     except SetupCancelled:
         return 0
     except Timeout:

@@ -77,18 +77,19 @@ function captionPhrases(words, duration, settings, overrideLook) {
   const phrases = groupLyricPhrases(words, duration, settings.aspect,
     (text) => captionWordText(text, settings.letterCase));
   return phrases.map((line, index) => {
-    const nextFrame = captionOnsetFrame(phrases[index + 1]?.[0].start ?? duration);
+    const nextStart = phrases[index + 1]?.[0].start ?? duration;
     const timed = line.map(({ text, start, end, source }) => {
       const look = source.styleOverride && overrideLook(source.styleOverride);
       return {
         text: look ? captionWordText(source.text, look.letterCase) : text,
         breakBefore: source.breakBefore === true, look,
-        frame: captionOnsetFrame(start), endFrame: Math.min(nextFrame, captionOnsetFrame(end)),
+        paragraphLayout: source.styleOverride?.layout, paragraphSpacing: source.styleOverride?.lineSpacing,
+        start, end: Math.min(nextStart, end), frame: captionOnsetFrame(start),
       };
     });
-    const startFrame = timed[0].frame;
-    const endFrame = timed.reduce((last, word) => Math.max(last, word.endFrame), startFrame);
-    return { words: timed, startFrame, endFrame, mixed: timed.some((word) => word.look) };
+    const start = timed[0].start;
+    const end = timed.reduce((last, word) => Math.max(last, word.end), start);
+    return { words: timed, start, end, startFrame: timed[0].frame, mixed: timed.some((word) => word.look) };
   });
 }
 
@@ -148,9 +149,10 @@ function captionArea(settings, width, height, spill) {
   const { outer, content, sigma } = captionBounds(settings, width, height);
   const [left, top, right, bottom] = content;
   const innerSide = Math.min(right - left, bottom - top);
+  const rasterLimit = Math.max(right - left, bottom - top);
   const wantedInset = Math.max(5, Math.min(Math.ceil(spill) + 2, Math.floor((innerSide - 2) / 4)));
   const inset = Math.max(0, Math.min(wantedInset, Math.floor((innerSide - 1) / 2)));
-  return { outer, left: left + inset, top: top + inset, right: right - inset, bottom: bottom - inset, sigma };
+  return { outer, left: left + inset, top: top + inset, right: right - inset, bottom: bottom - inset, rasterLimit, sigma };
 }
 
 function wrappedRows(tokens, size, width, useInk) {
@@ -175,12 +177,12 @@ function blockHeight(rowCount, pitch, ascent, descent) {
   return (rowCount > 1 ? (rowCount - 1) * pitch : 0) + ascent + descent;
 }
 
-function fitPhrase(context, phrase, style) {
+function measurePhrase(context, phrase, style) {
   context.textBaseline = "alphabetic";
   context.textAlign = "left";
   const measurements = new Map();
   let measuring = null;
-  const tokens = phrase.words.flatMap((word, index) => {
+  return phrase.words.flatMap((word, index) => {
     const look = word.look || style.wordLook;
     const { appearance, ratio } = look;
     const stretchX = appearance?.stretchX || 1;
@@ -209,22 +211,9 @@ function fitPhrase(context, phrase, style) {
       return { text, index, breakBefore, look, ...metrics.get(text) };
     });
   });
-  const { area, spacing, positioned, justify } = style;
-  const ascent = Math.max(...tokens.map((token) => token.ascent));
-  const descent = Math.max(...tokens.map((token) => token.descent));
-  const width = Math.max(1, area.right - area.left);
-  const height = Math.max(1, area.bottom - area.top);
-  const widest = Math.max(...tokens.map((token) => positioned ? token.ink : token.advance));
-  const widthLimit = width * measureSize / widest;
-  const requiredRows = 1 + tokens.slice(1).filter((token) => token.breakBefore).length;
-  const heightLimit = height / blockHeight(requiredRows, spacing, ascent / measureSize, descent / measureSize);
-  const sizeLimit = Math.min(widthLimit, heightLimit, style.nominalSize);
-  function fits(candidate) {
-    const rows = wrappedRows(tokens, candidate, width, positioned);
-    const scale = candidate / measureSize;
-    return blockHeight(rows.length, spacing * candidate, ascent * scale, descent * scale) <= height
-      && rows.every((row) => row.width <= width);
-  }
+}
+
+function fittedSize(sizeLimit, fits) {
   let low = 1;
   let high = Math.floor(sizeLimit);
   if (high < 1 || !fits(1)) {
@@ -236,20 +225,110 @@ function fitPhrase(context, phrase, style) {
       if (fits(candidate)) low = candidate;
       else high = candidate;
     }
-    low = Math.max(Number.MIN_VALUE, low);
-  } else {
-    while (low < high) {
-      const candidate = low + Math.ceil((high - low) / 2);
-      if (fits(candidate)) low = candidate;
-      else high = candidate - 1;
+    return Math.max(Number.MIN_VALUE, low);
+  }
+  while (low < high) {
+    const candidate = low + Math.ceil((high - low) / 2);
+    if (fits(candidate)) low = candidate;
+    else high = candidate - 1;
+  }
+  return low;
+}
+
+function paragraphRuns(phrase, tokens, style) {
+  if (!phrase.words.some(({ paragraphLayout, paragraphSpacing }) =>
+    paragraphLayout !== undefined || paragraphSpacing !== undefined)) return null;
+  const runs = [];
+  for (const token of tokens) {
+    const { paragraphLayout, paragraphSpacing } = phrase.words[token.index];
+    let run = runs.at(-1);
+    if (!run || run.explicitLayout !== paragraphLayout || run.explicitSpacing !== paragraphSpacing) {
+      run = {
+        explicitLayout: paragraphLayout, explicitSpacing: paragraphSpacing,
+        layout: paragraphLayout ?? style.layout, scale: 0, tokens: [],
+      };
+      runs.push(run);
+    }
+    run.tokens.push(token);
+    run.scale = Math.max(run.scale, token.look.ratio * (token.look.appearance?.stretchY || 1));
+  }
+  const limit = style.area.rasterLimit * 1000;
+  for (const run of runs) {
+    run.lineSpacing = Math.min(limit, run.explicitSpacing ?? style.lineSpacing);
+    run.spacing = run.lineSpacing * run.scale;
+  }
+  return runs;
+}
+
+function singleWordRuns(runs) {
+  const byWord = new Map();
+  for (const { layout, lineSpacing, tokens } of runs) {
+    for (const token of tokens) {
+      if (!byWord.has(token.index)) {
+        const scale = token.look.ratio * (token.look.appearance?.stretchY || 1);
+        byWord.set(token.index, { layout, spacing: lineSpacing * scale, tokens: [] });
+      }
+      byWord.get(token.index).tokens.push(token);
     }
   }
+  return byWord;
+}
+
+function rightToLeft(tokens) {
   const script = tokens.map((token) => token.text).join("").match(/\p{L}/u)?.[0] || "";
+  return /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/u.test(script);
+}
+
+function separateRows(runs, size, width, mode, count = Infinity) {
+  return runs.flatMap(({ layout, spacing, tokens }) => {
+    if (mode === "reveal" && tokens[0].index >= count) return [];
+    const visible = mode === "reveal" && layout === "justify" ? tokens.filter((token) => token.index < count) : tokens;
+    const rtl = count === Infinity ? undefined : rightToLeft(visible);
+    return wrappedRows(visible, size, width, true).map((row, index) => ({
+      ...row, layout, spacing, rtl, first: index === 0,
+    }));
+  });
+}
+
+function rowAdvance(rows, size) {
+  return rows.slice(0, -1).reduce((total, row) => total + row.spacing * size, 0);
+}
+
+function fitPhrase(context, phrase, style) {
+  const tokens = measurePhrase(context, phrase, style);
+  const { area, spacing, positioned, justify } = style;
+  const ascent = Math.max(...tokens.map((token) => token.ascent));
+  const descent = Math.max(...tokens.map((token) => token.descent));
+  const width = Math.max(1, area.right - area.left);
+  const height = Math.max(1, area.bottom - area.top);
+  const runs = paragraphRuns(phrase, tokens, style);
+  const singles = runs && style.mode === "single" ? singleWordRuns(runs) : null;
+  const stacks = singles ? [...singles.values()].map((run) => [run]) : runs ? [runs] : [];
+  const widest = Math.max(...tokens.map((token) => positioned || runs ? token.ink : token.advance));
+  const widthLimit = width * measureSize / widest;
+  const requiredRows = 1 + tokens.slice(1).filter((token) => token.breakBefore).length;
+  const minimumHeight = runs ? (ascent + descent) / measureSize
+    : blockHeight(requiredRows, spacing, ascent / measureSize, descent / measureSize);
+  const sizeLimit = Math.min(widthLimit, height / minimumHeight, style.nominalSize);
+  function fits(candidate) {
+    const scale = candidate / measureSize;
+    if (runs) {
+      return stacks.every((stack) => {
+        const rows = separateRows(stack, candidate, width, style.mode);
+        return rowAdvance(rows, candidate) + (ascent + descent) * scale <= height
+          && rows.every((row) => row.width <= width);
+      });
+    }
+    const rows = wrappedRows(tokens, candidate, width, positioned);
+    return blockHeight(rows.length, spacing * candidate, ascent * scale, descent * scale) <= height
+      && rows.every((row) => row.width <= width);
+  }
+  const size = fittedSize(sizeLimit, fits);
   return {
-    tokens, size: low, width,
-    ascent: ascent * low / measureSize, descent: descent * low / measureSize,
-    rtl: /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}]/u.test(script),
-    rows: justify || style.mode === "single" ? null : wrappedRows(tokens, low, width, positioned),
+    tokens, size, width, runs, singles,
+    ascent: ascent * size / measureSize, descent: descent * size / measureSize,
+    rtl: rightToLeft(tokens),
+    rows: runs || justify || style.mode === "single" ? null : wrappedRows(tokens, size, width, positioned),
   };
 }
 
@@ -287,7 +366,7 @@ function drawStyledGlyphs(context, glyphs, size, ascent, look, mode, frame, phra
   if (look.shadow) layers.push({ tint: look.shadowColor, opacity: .72, size: 0, blur: size * look.shadowSoftness, x: shadowX, y: shadowY });
   layers.push({ tint: null, opacity: 1, size: 0, blur: 0, x: 0, y: 0 });
   context.letterSpacing = look.tracking * size + "px";
-  const poses = glyphs.map(({ token, x, y, fill }) => {
+  const poses = glyphs.map(({ token, x, y, fill, rtl }) => {
     const onset = animatedWord ? phrase.words[token.index].frame : phrase.startFrame;
     const time = (frame - onset) / framesPerSecond;
     const u = look.motion === "none" ? 1 : Math.max(0, Math.min(1, time / look.motionDuration));
@@ -296,7 +375,7 @@ function drawStyledGlyphs(context, glyphs, size, ascent, look, mode, frame, phra
     const scale = look.motion === "pop" ? 1 - .22 * remaining : 1;
     return {
       token, x: x + (scale - 1) * token.left * size / measureSize, y: y + (scale - 1) * ascent +
-        (look.motion === "slide" ? size * .22 * remaining : 0), fill, opacity, scale,
+        (look.motion === "slide" ? size * .22 * remaining : 0), fill, opacity, scale, rtl,
       blur: look.motion === "blur" ? size * .09 * remaining : 0,
     };
   });
@@ -306,6 +385,7 @@ function drawStyledGlyphs(context, glyphs, size, ascent, look, mode, frame, phra
       if (!pose.opacity) continue;
       context.save();
       context.globalAlpha = pose.opacity * layer.opacity;
+      if (pose.rtl !== undefined) context.direction = pose.rtl ? "rtl" : "ltr";
       const extraBlur = layer.blur + pose.blur;
       if (extraBlur) context.filter = `blur(${extraBlur}px)`;
       context.translate(pose.x + layer.x, pose.y + layer.y);
@@ -324,27 +404,33 @@ function drawStyledGlyphs(context, glyphs, size, ascent, look, mode, frame, phra
 }
 
 function phraseGlyphs(phrase, count, style) {
-  const { size, width, ascent, descent, rtl } = phrase.fitted;
-  const { area, position, layout, justify, positioned, spacing, mode } = style;
-  const rows = justify || mode === "single"
-    ? wrappedRows(phrase.fitted.tokens.filter((token) => mode === "single" ? token.index === count - 1
-      : mode !== "reveal" || token.index < count), size, width, positioned)
-    : phrase.fitted.rows;
+  const { size, width, ascent, descent, rtl, runs, singles } = phrase.fitted;
+  const { area, position, justify, spacing, mode } = style;
+  const positioned = style.positioned || Boolean(runs);
+  let rows = phrase.fitted.rows;
+  if (runs) {
+    rows = separateRows(singles ? [singles.get(count - 1)] : runs, size, width, mode, count);
+  } else if (justify || mode === "single") {
+    const visible = phrase.fitted.tokens.filter((token) => mode === "single" ? token.index === count - 1
+      : mode !== "reveal" || token.index < count);
+    rows = wrappedRows(visible, size, width, positioned);
+  }
   const pitch = size * spacing;
-  const height = blockHeight(rows.length, pitch, ascent, descent);
+  const height = runs ? rowAdvance(rows, size) + ascent + descent : blockHeight(rows.length, pitch, ascent, descent);
   let baseline = area.top + ascent;
   if (position === "bottom") baseline = area.bottom - height + ascent;
   else if (position === "middle") baseline += (area.bottom - area.top - height) / 2;
   const glyphs = [];
 
   for (const row of rows) {
-    const tokens = rtl ? [...row.tokens].reverse() : row.tokens;
+    const tokens = (row.rtl ?? rtl) ? [...row.tokens].reverse() : row.tokens;
+    const layout = row.layout ?? style.layout;
     let gap = size * .25;
     let x = area.left;
-    if (justify) {
+    if (layout === "justify") {
       const available = width - tokens.reduce((sum, token) => sum + token.width, 0);
       if (tokens.length > 1) gap = Math.max(0, available) / (tokens.length - 1);
-      else if (row === rows[0]) x += available / 2;
+      else if (row.first ?? (row === rows[0])) x += available / 2;
     } else if (layout === "right") {
       x += width - row.width;
     } else if (layout === "center") {
@@ -354,11 +440,11 @@ function phraseGlyphs(phrase, count, style) {
       if (mode !== "reveal" || token.index < count) {
         const drawX = positioned ? x + token.left * size * token.look.ratio / measureSize : x;
         const fill = mode === "karaoke" && token.index >= count ? "#fff" : token.look.accent;
-        glyphs.push({ token, x: drawX, y: baseline, fill });
+        glyphs.push({ token, x: drawX, y: baseline, fill, rtl: row.rtl });
       }
       x += token.width + gap;
     }
-    baseline += pitch;
+    baseline += row.spacing === undefined ? pitch : row.spacing * size;
   }
   return glyphs;
 }
@@ -376,7 +462,8 @@ function paintGlyphs(context, glyphs, phrase, look, ascent, mode, frame) {
   if (look.appearance) {
     drawStyledGlyphs(context, glyphs, size, ascent, look.appearance, mode, frame, phrase);
   } else {
-    for (const { token, x, y, fill } of glyphs) {
+    for (const { token, x, y, fill, rtl } of glyphs) {
+      if (rtl !== undefined) context.direction = rtl ? "rtl" : "ltr";
       context.fillStyle = fill;
       context.strokeText(token.text, x, y);
       context.fillText(token.text, x, y);
@@ -509,6 +596,7 @@ export function createLiveLyrics(canvas) {
 
   function render(seconds) {
     playhead = Number.isFinite(seconds) ? seconds : null;
+    // Visibility follows authored times. Motion and grain follow the export frame rate.
     const frame = playhead === null ? -1 : Math.floor(playhead * framesPerSecond + 1e-8);
     let active = -1;
     let count = 0;
@@ -517,17 +605,17 @@ export function createLiveLyrics(canvas) {
       let last = phrases.length;
       while (first < last) {
         const index = (first + last) >> 1;
-        if (phrases[index].startFrame <= frame) first = index + 1;
+        if (phrases[index].start <= playhead) first = index + 1;
         else last = index;
       }
-      if (first && frame < phrases[first - 1].endFrame) {
+      if (first && playhead < phrases[first - 1].end) {
         const words = phrases[first - 1].words;
-        const activeWord = words.findLastIndex((word) => word.frame <= frame && frame < word.endFrame);
+        const activeWord = words.findLastIndex((word) => word.start <= playhead && playhead < word.end);
         if (activeWord !== -1) {
           active = first - 1;
           if (style.mode === "single") count = activeWord + 1;
           else if (style.mode !== "plain") {
-            const upcoming = words.findIndex((word) => word.frame > frame);
+            const upcoming = words.findIndex((word) => word.start > playhead);
             count = upcoming === -1 ? words.length : upcoming;
           }
         }

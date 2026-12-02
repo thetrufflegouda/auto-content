@@ -1,4 +1,4 @@
-"""Keep inactive editor snapshots alongside the current working draft."""
+"""Keep inactive version and section snapshots alongside the current editor."""
 
 import json
 
@@ -26,6 +26,11 @@ def version_name(value):
     return name
 
 
+def section_draft_key(number, draft):
+    section = draft.get("section")
+    return number, section["id"] if section is not None else None
+
+
 def version_fields(value):
     if not isinstance(value, dict) or not _version_number(value.get("active")):
         raise ValueError("Choose a valid active timeline version.")
@@ -48,18 +53,54 @@ def version_fields(value):
     if not isinstance(names, dict) or not names.keys() <= set(map(str, numbers)):
         raise ValueError("Each draft name must belong to a saved timeline version.")
     named = {number: version_name(name) for number, name in names.items()}
+    section_drafts = value.get("sectionDrafts", [])
+    if not isinstance(section_drafts, list):
+        raise ValueError("Send the working timelines for the saved sections.")
+    parked = {}
+    for entry in section_drafts:
+        if (not isinstance(entry, dict) or not _version_number(entry.get("number"))
+                or entry["number"] not in numbers or not isinstance(entry.get("draft"), dict)):
+            raise ValueError("Each section timeline must belong to a saved timeline version.")
+        number, draft = entry["number"], entry["draft"]
+        section = draft.get("section")
+        if section is not None and (not isinstance(section, dict) or not isinstance(section.get("id"), str)
+                                    or not section["id"]):
+            raise ValueError("A section timeline must refer to a valid song section.")
+        key = section_draft_key(number, draft)
+        if key in parked:
+            raise ValueError("Each version must have only one working timeline per song section.")
+        parked[key] = {"number": number, "draft": draft}
     return {"active": active, "inactive": sorted(snapshots, key=lambda entry: entry["number"]),
-            **({"names": named} if named else {})}
+            **({"names": named} if named else {}),
+            **({"sectionDrafts": list(parked.values())} if parked else {})}
 
 
 def map_version_drafts(versions, transform):
-    return {
-        **versions,
-        "inactive": [
+    mapped = {**versions}
+    for key in ("inactive", "sectionDrafts"):
+        if key not in versions:
+            continue
+        mapped[key] = [
             {"number": entry["number"], "draft": transform(entry["draft"])}
-            for entry in versions["inactive"]
-        ],
-    }
+            for entry in versions[key]
+        ]
+    return mapped
+
+
+def inactive_drafts(versions):
+    return [entry["draft"] for group in ("inactive", "sectionDrafts") for entry in versions.get(group, [])]
+
+
+def swap_section_draft(versions, identifier, outgoing, *, consume_incoming=True):
+    """Park the outgoing timeline and take a snapshot when explicitly switching."""
+    active = versions["active"]
+    parked = {section_draft_key(row["number"], row["draft"]): row["draft"]
+              for row in versions.get("sectionDrafts", [])}
+    incoming = parked.pop((active, identifier), None) if consume_incoming else None
+    if outgoing is not None:
+        parked[section_draft_key(active, outgoing)] = outgoing
+    versions["sectionDrafts"] = [{"number": number, "draft": draft} for (number, _), draft in parked.items()]
+    return incoming
 
 
 def read_versions(conn, root):

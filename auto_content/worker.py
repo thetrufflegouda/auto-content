@@ -447,11 +447,9 @@ def _analyze(request):
             warnings.extend(aligned["warnings"])
         elif captions:
             from .analysis import transcribe_lyrics
-            from .render import assign_auto_lyric_lines
 
             _stage("Transcribing and timing lyrics")
-            words = transcribe_lyrics(lyric_audio, start, duration, Path(request["model_dir"]))
-            words = assign_auto_lyric_lines(words, duration, settings)
+            words = transcribe_lyrics(lyric_audio, start, duration, Path(request["model_dir"]), settings=settings)
             if not words:
                 warnings.append("No lyrics were detected in this excerpt.")
 

@@ -1,8 +1,9 @@
 import { createLyricReview } from "./lyric-review.js";
+import { createManualLyricPlacement } from "./manual-lyric-placement.js";
 import { createBatchEditor } from "./batch.js";
 import { createTimelineVersions } from "./timeline-versions.js";
 import { createLyricBox } from "./lyric-box.js";
-import { createLyricTimeline } from "./lyric-timeline.js";
+import { createLyricTimeline, savedLyricsDragType } from "./lyric-timeline.js";
 import { paintPlatformGuide } from "./platform-guide.js";
 import { createSongSource, maximumExcerptLength } from "./song-source.js";
 import { createLiveLyrics, defaultLyricBox } from "./live-lyrics.js";
@@ -16,10 +17,12 @@ import { createTimingReview } from "./timing-review.js";
 import { serializeSrt } from "./srt.js";
 import { createDraftClient } from "./draft-client.js";
 import { createEditHistory } from "./edit-history.js";
+import { planExcerptRelocation } from "./excerpt-relocation.js";
 import { editorProjectFingerprint, projectHasChanges } from "./project-changes.js";
 import { captionOnsetFrame, captionWordText, groupLyricPhrases } from "./lyric-phrases.js";
 
 const $ = (id) => document.getElementById(id);
+const mediaClockTolerance = 2e-6;
 const fieldNames = ["aspect", "framing", "captions", "position", "accent", "font", "letterCase", "layout", "lineSpacing"];
 const defaultSettings = {
   cutRhythm: "adaptive", every: 2, aspect: "9:16", framing: "fill", captions: "reveal",
@@ -32,7 +35,8 @@ const styleDefaults = {
   textShadowSoftness: 4, textShadowColor: "#000000", textGlow: 0, textGlowColor: "#f5f7fa",
   textBlur: 0, textGrain: 0, textMotion: "none", textMotionDuration: .22,
 };
-const wordStyleFields = ["font", "letterCase", "accent", ...Object.keys(styleDefaults)];
+const wordAppearanceFields = ["font", "letterCase", "accent", ...Object.keys(styleDefaults)];
+const wordStyleFields = [...wordAppearanceFields, "layout", "lineSpacing"];
 const positiveCaptionFields = new Set(["textSize", "textStretchX", "textStretchY", "textMotionDuration", "lineSpacing"]);
 const captionSliders = new Map();
 const builtIns = [
@@ -49,7 +53,7 @@ const builtIns = [
 ];
 
 const state = {
-  templates: [], sections: [], archivedSection: null, busy: false, edit: null, output: null,
+  templates: [], sections: [], archivedSections: [], savedLyrics: [], busy: false, edit: null, output: null,
   recording: null, timelineSong: null, lyricsKey: null, lyricsCoverage: null, modelReady: false,
   styleOverrides: new Set(), lineSpacingSet: true,
 };
@@ -69,10 +73,16 @@ let workingSectionId = "";
 let approvedSectionView = null;
 let wordStyleScope = null;
 let wordStyleGesture = null;
+let projectFootageLook;
+let projectFootageGesture = null;
+let videoStyleClip = null;
 let projectName = null;
 let blankProject = null;
 let projectBaseline = null;
 let openingEditor = null;
+let editorReady = false;
+let projectRequestPoll = null;
+let checkingProjectRequest = null;
 const versionsChangedKey = "auto-content-versions-changed";
 const draftClient = createDraftClient({ api, snapshot: captureDraft,
   onStatus: (text, error) => message($("draft-status"), text, error),
@@ -89,9 +99,10 @@ const lyrics = createLyricReview({
   canEditLines: () => !state.busy && Boolean(songSource.current()) &&
     (!selectedSection() || state.lyricsKey === currentLyricsKey()),
   canDelete: () => !state.busy && !restoringDraft,
-  onSelection: (id) => {
+  getSelectedWords: () => lyricTimeline.getStyleSelection(),
+  onSelection: (id, extend) => {
     selectedLyricId = id;
-    lyricTimeline.setSelectedWord(id);
+    lyricTimeline.setSelectedWord(id, extend);
     syncBoxSample();
   },
 });
@@ -100,6 +111,7 @@ const timelineNotice = $("lyric-timeline-notice");
 const songSource = createSongSource({
   runJob, message, onSource: syncSong, onRange: syncRange,
   onEdit: (edit) => editHistory.record("range", edit),
+  moveExcerpt: prepareExcerptMove,
 });
 const liveLyrics = createLiveLyrics($("live-lyrics"));
 const boxSample = createLiveLyrics($("lyric-box-sample"));
@@ -107,11 +119,7 @@ const clipPreview = createClipPreview({
   mount: $("clip-preview"), runJob,
   onStatus: (text, error) => message($("preview-note"), text, error),
 });
-const footageControls = createFootageLookControls($("footage-look"), () => {
-  $("output-actions").hidden = true;
-  clipPreview.setLook(footageControls.get());
-  draftClient.queue();
-});
+const footageControls = createFootageLookControls($("footage-look"), changeVideoStyle);
 let previewAnimation = 0;
 let lookAudition = null;
 let selectedLyricId = null;
@@ -124,18 +132,28 @@ const lyricTimeline = createLyricTimeline({
   zoom: $("lyric-timeline-zoom"), zoomLabel: $("lyric-timeline-zoom-label"),
   snap: $("lyric-timeline-snap"), maximumRange: maximumExcerptLength,
   getTime: sourceTime, seek: seekSong, isPlaying: () => !songSource.audio.paused,
-  toggleReviewLoop: () => timingReview.toggle(),
   onRangeChange: (range, placement) => songSource.setRange(range, placement),
   onCutsPreview: (cuts) => syncCutPlan(cuts),
   onCutsChange: commitCutTrack,
+  onCutSelect: (index) => showVideoStyle(index, true),
+  onClipStyleAction: editClipStyle,
   onClipDrop: placeClip,
+  onSavedLyricsDrop: insertSavedLyrics,
+  onLyricDraw: (start, end) => manualLyricPlacement.drawSpan(start, end),
   onWordSelect: (id) => {
-    $("inspector-lyrics").open = true;
+    if (id !== null) $("inspector-lyrics").open = true;
     lyrics.selectWord(id);
   },
-  onStyleSelection: showWordStyle,
+  onStyleSelection: (ids) => {
+    showWordStyle(ids);
+    if (ids.length && $("style-video-tab").getAttribute("aria-selected") === "true") {
+      selectStyleTab($("style-type-tab"));
+    }
+    updateSavedLyricsControls();
+    lyrics.refreshLineControls();
+  },
   onStyleAction: editWordStyle,
-  onWordDelete: (id) => lyrics.deleteWord(id, { focusRow: false }),
+  onWordDelete: (ids) => lyrics.deleteWords(ids, { focus: null }),
   onTimingChange: (changes) => {
     lyrics.commitTiming(changes);
     message(timelineNotice, "");
@@ -147,10 +165,26 @@ const timingReview = createTimingReview({
   loopButton: $("lyric-timeline-loop"), speedSelect: $("lyric-timeline-speed"),
   getRange: () => {
     const range = songSource.range();
-    return range?.placed ? range : null;
+    return range?.placed && !manualLyricPlacement.isRecording() ? range : null;
   },
   getReady: () => !state.busy && sourceTime() !== null,
   onLoopChange: (range) => lyricTimeline.setReviewRange(range),
+  onError: (error) => message(timelineNotice, error.message, true),
+});
+const manualLyricPlacement = createManualLyricPlacement({
+  getRange: () => songSource.range(), getTime: sourceTime,
+  getBeats: () => songSource.current()?.beats ?? [], pause: pauseMedia,
+  play(start) {
+    if (!seekSong(start, true)) throw new Error("Wait for the soundtrack to load before recording placement.");
+    return songSource.audio.play();
+  },
+  setDrawMode: lyricTimeline.setLyricDrawMode,
+  insert: lyrics.insertLines,
+  onRecordMarkers: (markers) => lyricTimeline.setLyricRecordingMarkers(markers.map(({ start }) => start)),
+  onRecordingChange: (recording) => {
+    timingReview.update();
+    $("audition-look").disabled = recording || state.busy || $("captions").value === "off";
+  },
   onError: (error) => message(timelineNotice, error.message, true),
 });
 const lyricBox = createLyricBox({
@@ -195,6 +229,10 @@ const lookPicker = createLookPicker({
   onApply(template) {
     if (state.busy) return false;
     const section = selectedSection();
+    finishWordStyleGesture();
+    finishProjectFootageGesture();
+    const before = JSON.stringify(getSettings());
+    const previousLook = lookPicker.current().id;
     loadSettings({
       ...template.settings,
       ...(section ? {
@@ -202,11 +240,23 @@ const lookPicker = createLookPicker({
         position: $("position").value,
       } : cutRhythmSettings()),
     });
+    const after = JSON.stringify(getSettings());
+    const restore = (settings, look) => {
+      loadSettings(JSON.parse(settings));
+      lookPicker.setLooks(builtIns, state.templates, look);
+    };
+    if (before !== after || previousLook !== template.id) editHistory.record("look", {
+      label: "apply look preset",
+      undo: () => restore(before, previousLook), redo: () => restore(after, template.id),
+    });
   },
 });
 
 function setBusy(busy) {
-  if (busy) finishWordStyleGesture();
+  if (busy) {
+    finishWordStyleGesture();
+    finishProjectFootageGesture();
+  }
   state.busy = busy;
   if (busy && lookAudition !== null) setLookAudition(false);
   for (const field of form.elements) field.disabled = busy;
@@ -218,7 +268,7 @@ function setBusy(busy) {
   batch.setBusy(busy);
   versions.setBusy(busy);
   clipsBin.setBusy(busy);
-  $("project-open").disabled = $("project-save").disabled = busy;
+  for (const id of ["project-new", "project-open", "project-save"]) $(id).disabled = busy;
   lyricBox.setBusy(busy);
   lyricTimeline.setBusy(busy);
   updateInputMode();
@@ -243,6 +293,7 @@ function updateHistoryControls() {
 
 function applyHistory(direction) {
   finishWordStyleGesture();
+  finishProjectFootageGesture();
   if (state.busy || restoringDraft || lyricBox.isEditing() || lyricTimeline.isEditing()
     || document.querySelector("dialog[open]")) return false;
   const label = editHistory.labels()[direction];
@@ -373,8 +424,11 @@ function replacementFootage() {
 }
 
 async function startNewDraft() {
-  if (!audioRecovery || state.busy || !confirmDraftReplacement()) return;
-  if (!await draftClient.flush()) return;
+  if (!audioRecovery || state.busy) return;
+  if (!await confirmEditorAction(
+    "Start a new edit and clear the current timeline? Save a project first to keep this edit.", "Start new edit",
+  )) return;
+  if (state.busy || !audioRecovery || !await draftClient.flush()) return;
   editHistory.clear();
   draftSource = retainedPlan = retainedFootage = null;
   audioRecovery = false;
@@ -393,11 +447,12 @@ async function startNewDraft() {
   draftClient.queue();
 }
 
-async function restoreDraft({ revision, draft, archivedSection }) {
+async function restoreDraft({ revision, draft, archivedSection, archivedSections = [] }) {
+  state.archivedSections = archivedSection && !archivedSections.some(({ id }) => id === archivedSection.id)
+    ? [...archivedSections, archivedSection] : archivedSections;
   if (!draft) { draftClient.start(revision); return; }
   restoringDraft = true;
   try {
-    state.archivedSection = archivedSection ?? null;
     const savedSection = sectionById(draft.section?.id);
     const section = savedSection?.revision === draft.section?.revision ? savedSection : null;
     showSections(section?.id);
@@ -535,8 +590,9 @@ function loadSettings(settings) {
     if (Object.hasOwn(settings, field)) state.styleOverrides.add(field);
   }
   state.lineSpacingSet = Object.hasOwn(settings, "lineSpacing");
-  footageControls.load(settings.footageLook);
-  clipPreview.setLook(footageControls.get());
+  projectFootageLook = settings.footageLook;
+  showVideoStyle(null);
+  clipPreview.setLook(projectFootageLook);
   flagChanged();
   updatePreviewFrame();
 }
@@ -551,16 +607,15 @@ function getSettings() {
   const values = Object.fromEntries(fieldNames.map((name) => [name, $(name).value]));
   const project = wordStyleScope?.project;
   if (project) {
-    for (const name of ["font", "letterCase", "accent"]) values[name] = project[name];
+    for (const name of ["font", "letterCase", "accent", "layout"]) values[name] = project[name];
   }
   const style = Object.fromEntries(Array.from(state.styleOverrides, (name) =>
     [name, project?.[name] ?? captionControlValue(name)]));
-  const spacing = $("lineSpacing");
+  const spacing = project?.lineSpacing ?? $("lineSpacing").valueAsNumber;
   return {
     ...values, ...cutRhythmSettings(),
-    lineSpacing: state.lineSpacingSet && Number.isFinite(spacing.valueAsNumber) && spacing.valueAsNumber > 0
-      ? spacing.valueAsNumber : undefined,
-    ...style, lyricBox: lyricBox.get(), footageLook: footageControls.get(),
+    lineSpacing: state.lineSpacingSet && Number.isFinite(spacing) && spacing > 0 ? spacing : undefined,
+    ...style, lyricBox: lyricBox.get(), footageLook: projectFootageLook,
   };
 }
 
@@ -576,7 +631,7 @@ function captionControlValue(name) {
   if (control.type !== "number" && control.type !== "range") return control.value;
   const number = control.valueAsNumber;
   if (!validCaptionNumber(control)) {
-    return styleDefaults[name];
+    return styleDefaults[name] ?? defaultSettings[name];
   }
   return name === "textBlur" || name === "textGrain" ? Math.round(number) : number;
 }
@@ -594,6 +649,9 @@ function projectWordStyle() {
 
 function showWordStyleControls(style) {
   ensureFontOption(style.font);
+  const inheritedLayout = $("layout-project");
+  inheritedLayout.hidden = !wordStyleScope;
+  inheritedLayout.disabled = inheritedLayout.hidden;
   for (const name of wordStyleFields) {
     setCaptionControl($(name), style[name]);
   }
@@ -625,15 +683,16 @@ function showWordStyle(ids, open = false) {
   }
   const project = projectWordStyle();
   wordStyleScope = { ids: [...ids], project };
-  showWordStyleControls({ ...project, ...overrides[0] });
+  showWordStyleControls({ ...project, ...overrides[0], layout: overrides[0].layout ?? "" });
   const panel = $("inspector-style");
   panel.dataset.wordStyle = "true";
   $("word-style-scope").hidden = false;
-  const mixed = overrides.some((style) => wordStyleFields.some((name) =>
-    (style[name] ?? project[name]) !== (overrides[0][name] ?? project[name])));
+  const mixed = overrides.some((style) => wordAppearanceFields.some((name) =>
+    (style[name] ?? project[name]) !== (overrides[0][name] ?? project[name]))
+    || style.layout !== overrides[0].layout || style.lineSpacing !== overrides[0].lineSpacing);
   $("word-style-label").textContent = ids.length === 1 ? "Word style"
     : ids.length + " selected words" + (mixed ? " · mixed styles" : "");
-  if ($("style-frame-tab").getAttribute("aria-selected") === "true") selectStyleTab($("style-type-tab"));
+  if (document.querySelector('.style-tabs [data-project-style][aria-selected="true"]')) selectStyleTab($("style-type-tab"));
   if (open) {
     panel.open = true;
     panel.closest(".inspector-scroll").scrollTop = 0;
@@ -646,8 +705,9 @@ function editWordStyle(action, ids) {
   const before = lyrics.readWordStyles(ids);
   if (before.size !== ids.length) return;
   const project = projectWordStyle();
+  const appearance = Object.fromEntries(wordAppearanceFields.map((name) => [name, project[name]]));
   const after = new Map(Array.from(before, ([id, style]) =>
-    [id, action === "separate" ? style ?? { ...project } : undefined]));
+    [id, action === "separate" ? style ?? appearance : undefined]));
   if (!lyrics.setWordStyles(after)) return;
   lyrics.recordWordStyles(action === "separate" ? "Separate word style" : "Return to project style", before);
   if (action === "separate") showWordStyle(ids, true);
@@ -664,7 +724,11 @@ function applyWordStyleControl(name) {
   }
   const value = captionControlValue(name);
   const current = lyrics.readWordStyles(wordStyleScope.ids);
-  lyrics.setWordStyles(new Map(Array.from(current, ([id, style]) => [id, { ...style, [name]: value }])));
+  lyrics.setWordStyles(new Map(Array.from(current, ([id, style]) => {
+    const after = { ...style, [name]: value };
+    if (name === "layout" && value === "") delete after.layout;
+    return [id, Object.keys(after).length ? after : undefined];
+  })));
   return true;
 }
 
@@ -689,7 +753,7 @@ function showFontFamilies(families) {
 
 function currentLyricWords(singleWord = false) {
   const rows = Array.from($("words").rows);
-  const selected = rows.find((row) => row.dataset.selected === "true") || rows[0];
+  const selected = rows.find((row) => row.dataset.timingId === selectedLyricId) || rows[0];
   if (selected) {
     const line = selected.dataset.line;
     const members = line && !singleWord ? rows.filter((row) => row.dataset.line === line) : [selected];
@@ -726,7 +790,7 @@ function updatePreviewFrame() {
 
 function sectionById(identifier) {
   return state.sections.find(({ id }) => id === identifier)
-    ?? (state.archivedSection?.id === identifier ? state.archivedSection : null);
+    ?? state.archivedSections.find(({ id }) => id === identifier) ?? null;
 }
 
 function selectedSection() {
@@ -735,8 +799,8 @@ function selectedSection() {
 
 function showSections(selected = "") {
   const options = state.sections.map(({ id, name }) => new Option(name, id));
-  if (state.archivedSection?.id === selected && !state.sections.some(({ id }) => id === selected)) {
-    options.push(new Option(state.archivedSection.name + " (project)", selected));
+  for (const { id, name } of state.archivedSections) {
+    if (!state.sections.some((section) => section.id === id)) options.push(new Option(name + " (project)", id));
   }
   $("section-select").replaceChildren(new Option("New section", ""), ...options);
   $("section-select").value = selected;
@@ -748,8 +812,16 @@ function workingAudioPath() {
   return draftSource?.audio ?? state.recording ?? "";
 }
 
-function confirmDraftReplacement() {
-  return window.confirm("Replace this working draft with a new edit? Your saved song sections, looks, and exports will be kept.");
+function confirmEditorAction(text, label) {
+  const dialog = $("editor-confirmation");
+  if (dialog.open) return Promise.resolve(false);
+  $("editor-confirmation-message").textContent = text;
+  $("editor-confirmation-accept").textContent = label;
+  dialog.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "accept"), { once: true });
+    dialog.showModal();
+  });
 }
 
 function showProjectName(name) {
@@ -762,6 +834,7 @@ function captureProject() {
   return {
     editor: editorProjectFingerprint(draft && { ...draft, sectionName: selectedSection()?.name }, retainedPlan),
     batch: batch.projectSnapshot(),
+    lyricGroups: JSON.stringify(state.savedLyrics.map(({ id }) => id)),
   };
 }
 
@@ -769,8 +842,9 @@ function projectCloseState() {
   if (window.sessionStorage.getItem(versionsChangedKey)) return "dirty";
   const baseline = projectName ? projectBaseline : blankProject;
   if (!baseline) return "clean";
-  const { editor, batch } = captureProject();
-  return projectHasChanges(editor ?? openingEditor, batch, baseline) ? "dirty" : "clean";
+  const { editor, batch, lyricGroups } = captureProject();
+  return lyricGroups !== baseline.lyricGroups || projectHasChanges(editor ?? openingEditor, batch, baseline)
+    ? "dirty" : "clean";
 }
 
 async function connectProjectControls() {
@@ -779,31 +853,37 @@ async function connectProjectControls() {
   $("project-controls").hidden = false;
   try {
     showProjectName(await desktop.project_name());
+    void checkProjectRequests();
   } catch (error) {
     message($("status"), error.message, true);
   }
 }
 
+async function saveProjectFile(desktop, saveAs = false) {
+  const section = selectedSection();
+  const [draftSaved, batchSaved] = await Promise.all([
+    draftClient.flush(), section ? batch.flush(section) : true,
+  ]);
+  if (!draftSaved || !batchSaved) {
+    message($("status"), "Finish saving the edit and its video drafts before saving the project.", true);
+    return false;
+  }
+  const snapshot = captureProject();
+  const name = await desktop.save_project(draftClient.revision(), saveAs);
+  if (!name) return false;
+  projectBaseline = snapshot;
+  window.sessionStorage.removeItem(versionsChangedKey);
+  showProjectName(name);
+  message($("status"), "Saved " + name + ".");
+  return true;
+}
+
 async function saveProject(saveAs = false) {
-  if (state.busy || !window.pywebview?.api?.save_project) return false;
+  const desktop = window.pywebview?.api;
+  if (state.busy || !desktop?.save_project) return false;
   setBusy(true);
   try {
-    const section = selectedSection();
-    const [draftSaved, batchSaved] = await Promise.all([
-      draftClient.flush(), section ? batch.flush(section) : true,
-    ]);
-    if (!draftSaved || !batchSaved) {
-      message($("status"), "Finish saving the edit and its video drafts before saving the project.", true);
-      return false;
-    }
-    const snapshot = captureProject();
-    const name = await window.pywebview.api.save_project(draftClient.revision(), saveAs);
-    if (!name) return false;
-    projectBaseline = snapshot;
-    window.sessionStorage.removeItem(versionsChangedKey);
-    showProjectName(name);
-    message($("status"), "Saved " + name + ".");
-    return true;
+    return await saveProjectFile(desktop, saveAs);
   } catch (error) {
     message($("status"), error.message, true);
     return false;
@@ -812,16 +892,39 @@ async function saveProject(saveAs = false) {
   }
 }
 
-async function openProject() {
+function checkProjectRequests() {
+  if (checkingProjectRequest) return checkingProjectRequest;
   const desktop = window.pywebview?.api;
-  if (state.busy || !desktop?.choose_project) return;
+  if (!editorReady || state.busy || document.querySelector("dialog[open]") || !desktop?.project_request_waiting) {
+    return Promise.resolve(false);
+  }
+  checkingProjectRequest = (async () => {
+    try {
+      const pending = await desktop.project_request_waiting();
+      if (pending != null && projectRequestPoll === null) {
+        projectRequestPoll = window.setInterval(checkProjectRequests, 750);
+      }
+      return pending ? await openProject(true) : false;
+    } catch (error) {
+      message($("status"), error.message, true);
+      return false;
+    }
+  })().finally(() => {
+    checkingProjectRequest = null;
+  });
+  return checkingProjectRequest;
+}
+
+async function openProject(requested = false) {
+  const desktop = window.pywebview?.api;
+  if (state.busy || !desktop?.choose_project || document.querySelector("dialog[open]")) return;
   setBusy(true);
   let opened = false;
   try {
-    if (!await desktop.choose_project()) return;
-    if ((window.sessionStorage.getItem(versionsChangedKey) || hasWorkingEdits(true) ||
-        parseFootage($("footage").value).length) && !window.confirm(
-      "Replace the active draft with this project? Choose Cancel and use Save project to keep your current edit."
+    const name = await desktop.choose_project(requested);
+    if (!name) return;
+    if (projectCloseState() === "dirty" && !await confirmEditorAction(
+      `Open “${name}”? Save your current project first to keep your latest edits.`, "Open project",
     )) return;
     pauseMedia();
     if (!await window.flushAutoContentDraft()) {
@@ -842,6 +945,44 @@ async function openProject() {
       setBusy(false);
     }
   }
+  return opened;
+}
+
+async function newProject() {
+  const desktop = window.pywebview?.api;
+  if (state.busy || !desktop?.new_project || document.querySelector("dialog[open]")) return false;
+  setBusy(true);
+  let created = false;
+  try {
+    if (projectCloseState() === "dirty") {
+      const choice = await desktop.confirm_new_project();
+      if (choice === "save") {
+        if (!await saveProjectFile(desktop)) return false;
+      } else if (choice !== "discard") {
+        return false;
+      }
+    }
+    pauseMedia();
+    // Settle any autosave already in flight without sending another snapshot of the outgoing project.
+    restoringDraft = true;
+    if (!await draftClient.flush()) {
+      message($("status"), "The current draft could not finish saving. Try New project again.", true);
+      return false;
+    }
+    created = await desktop.new_project(draftClient.revision());
+    if (created) {
+      window.sessionStorage.removeItem(versionsChangedKey);
+      window.location.reload();
+    }
+  } catch (error) {
+    message($("status"), error.message, true);
+  } finally {
+    if (!created) {
+      restoringDraft = false;
+      setBusy(false);
+    }
+  }
+  return created;
 }
 
 async function activateVersion(endpoint, payload) {
@@ -852,7 +993,7 @@ async function activateVersion(endpoint, payload) {
     restoringDraft = false;
     throw error;
   }
-  // The named file still contains the versions from the last Save Project.
+  // The named file still contains the timeline snapshots from the last Save Project.
   window.sessionStorage.setItem(versionsChangedKey, "true");
   window.location.reload();
 }
@@ -865,41 +1006,64 @@ function rememberApprovedSection(section) {
   approvedSectionView = section ? { id: section.id, revision: section.revision, view: sectionView() } : null;
 }
 
-function hasWorkingEdits(replaceLook = false) {
+function hasWorkingEdits() {
   const section = sectionById(workingSectionId);
   if (state.edit?.cuts.length || retainedPlan) return true;
+  const range = songSource.range() ?? draftSource?.range;
+  if (section && range && !sectionMatchesRange(section, range)) return true;
   if (section && approvedSectionView?.id === section.id && approvedSectionView.revision === section.revision) {
     return approvedSectionView.view !== sectionView();
   }
-  const range = draftSource?.range;
-  return lyrics.readDraft().length > 0 || (!section && Boolean(range?.inPlaced || range?.outPlaced))
-    || (replaceLook && Boolean(lyricBox.get()));
+  return lyrics.readDraft().length > 0 || (!section && Boolean(range?.inPlaced || range?.outPlaced));
 }
 
-function requestWorkingSection(section) {
+async function requestWorkingSection(section) {
   const target = section?.id ?? "";
-  if (target === workingSectionId) return;
+  // A native select changes its value before the change event. Flush with the old binding still in place.
+  $("section-select").value = workingSectionId;
+  if (state.busy || target === workingSectionId) return;
   const previous = sectionById(workingSectionId);
-  // Starting a new section keeps the timing and shots on this song, but resets the box.
-  const wouldLoseEdit = section ? hasWorkingEdits(true) : Boolean(lyricBox.get()) &&
-    JSON.stringify(lyricBox.get()) !== JSON.stringify(previous?.settings.lyricBox ?? null);
-  if (wouldLoseEdit && !confirmDraftReplacement()) {
-    $("section-select").value = workingSectionId;
-    return;
+  setBusy(true);
+  pauseMedia();
+  let reloading = false;
+  try {
+    const [draftSaved, batchSaved] = await Promise.all([
+      draftClient.flush(), previous ? batch.flush(previous) : true,
+    ]);
+    if (!draftSaved || !batchSaved) {
+      message($("status"), "Finish saving the current edit before switching sections.", true);
+      return;
+    }
+    restoringDraft = true;
+    const { restored } = await api("/api/sections/activate", {
+      id: section?.id ?? null, revision: draftClient.revision(),
+      ...(section ? { sectionRevision: section.revision } : {}),
+    });
+    if (restored) {
+      window.sessionStorage.setItem(versionsChangedKey, "true");
+      reloading = true;
+      window.location.reload();
+    }
+  } catch (error) {
+    message($("status"), error.message, true);
+  } finally {
+    if (!reloading) {
+      restoringDraft = false;
+      setBusy(false);
+    }
   }
-  showSections(target);
-  void applySection(section);
-  flagChanged();
 }
 
 async function deleteWorkingSection() {
   const section = selectedSection();
   if (!section || section.archived || state.busy || audioRecovery) return;
-  if (!window.confirm('Delete "' + section.name + '" from saved song sections? Your current edit and saved projects will be kept.')) return;
+  if (!await confirmEditorAction(
+    `Delete “${section.name}” from saved song sections? Copies already saved in project files stay there.`, "Delete section",
+  )) return;
   setBusy(true);
   try {
-    if (!await batch.flush(section)) {
-      message($("status"), "Finish saving the video drafts before deleting this song section.", true);
+    if (!await window.flushAutoContentDraft()) {
+      message($("status"), "Finish saving the current edit before deleting this song section.", true);
       return;
     }
     const lyricsCurrent = state.lyricsKey !== null && state.lyricsKey === currentLyricsKey();
@@ -923,35 +1087,37 @@ function updateInputMode() {
   const section = selectedSection();
   const saved = Boolean(section);
   const ready = Boolean(songSource.current());
-  const placed = ready && Boolean(songSource.range()?.placed);
+  const range = songSource.range();
+  const placed = ready && Boolean(range?.placed);
   clipsBin.setCanPlace(placed && !audioRecovery && !retainedPlan);
   $("section-select").disabled = state.busy || audioRecovery;
-  $("section-new").disabled = state.busy || audioRecovery || !saved;
-  $("section-rename").disabled = $("section-delete").disabled = state.busy || audioRecovery || !saved || section.archived;
-  $("lyrics-source").hidden = saved;
-  const pasted = !saved && $("lyrics-mode").value === "paste";
+  $("section-new").disabled = state.busy;
+  $("section-rename").disabled = state.busy || (saved && (audioRecovery || section.archived));
+  $("section-delete").disabled = state.busy || audioRecovery || !saved || section.archived;
+  $("lyrics-source").hidden = false;
+  const pasted = $("lyrics-mode").value === "paste";
   $("lyrics-paste").hidden = !pasted;
+  manualLyricPlacement.setContext(pasted && placed && !state.busy);
   if (pasted) {
     const excerpt = lyricsScope() === "excerpt";
     $("lyrics-paste-label").textContent = excerpt ? "Excerpt lyrics" : "Song lyrics";
     $("lyrics-paste-help").textContent = excerpt
-      ? "Paste the lines inside In and Out. Words that need timing stay in the table for review."
-      : "Paste the full song. Auto Content finds the lines inside In and Out.";
+      ? "For automatic timing, include the lyrics inside In and Out."
+      : "For automatic timing, include the full song.";
   }
-  for (const id of ["start", "end"]) $(id).disabled = state.busy || saved || !ready;
-  $("cut-rhythm").disabled = state.busy || saved;
+  for (const id of ["start", "end"]) $(id).disabled = state.busy || !ready;
+  $("cut-rhythm").disabled = state.busy;
   $("analyze").disabled = state.busy || !placed;
   $("time-lyrics").disabled = state.busy || !placed;
   $("lyric-timeline-fit").disabled = state.busy || !placed;
-  $("audition-look").disabled = state.busy || $("captions").value === "off";
+  $("audition-look").disabled = state.busy || manualLyricPlacement.isRecording() || $("captions").value === "off";
   $("add-word").disabled = state.busy || !ready;
   $("new-lyric-text").disabled = state.busy || !ready;
-  $("time-lyrics").textContent = saved ? "Load saved lyrics"
-    : state.lyricsCoverage ? "Regenerate lyrics" : "Generate lyrics";
+  $("time-lyrics").textContent = state.lyricsCoverage ? "Regenerate lyrics" : "Generate lyrics";
   updateSubtitleDownload();
+  updateSavedLyricsControls();
   lyrics.refreshLineControls();
-  $("analyze").textContent = saved ? "Use saved cuts"
-    : state.edit?.cuts.some(({ file }) => file !== null) ? "Regenerate video" : "Generate video";
+  $("analyze").textContent = state.edit?.cuts.some(({ file }) => file !== null) ? "Regenerate video" : "Generate video";
   $("lyric-timeline-help").textContent = ready && !placed
     ? "Place In and Out to generate lyrics or video cuts. Drag the handles or use I and O at the playhead."
     : "Click to seek and scroll over the timeline to zoom. Enter returns to In. Drag clips or lyrics to edit.";
@@ -965,40 +1131,13 @@ function updateInputMode() {
   updateTimelineTransport();
 }
 
-async function applySection(section) {
-  editHistory.clear();
-  rememberApprovedSection(null);
-  lyricBox.load(section?.settings.lyricBox);
-  if (section) {
-    state.lyricsKey = null;
-    $("audio").value = section.audioPath;
-    loadSettings(section.settings);
-  }
-  updateInputMode();
-  batch.setSection(section);
-  const loaded = await loadEditorSong($("audio").value, section);
-  if (loaded && section && selectedSection() === section && state.lyricsKey === currentLyricsKey()) {
-    rememberApprovedSection(section);
-  }
-  if (loaded && !section && !selectedSection() && state.edit?.sectionId && state.lyricsKey !== null) {
-    state.lyricsKey = currentLyricsKey();
-  }
-}
-
 async function loadEditorSong(path, section = selectedSection(), options) {
   if (audioRecovery) {
     if (path.trim()) await retryDraft({ audio: path.trim(), footage: replacementFootage() });
     return songSource.current();
   }
   const loaded = await songSource.load(path, section, null, options);
-  if (loaded && section && selectedSection()?.id === section.id && state.lyricsKey !== currentLyricsKey()) {
-    const cue = () => {
-      if (selectedSection()?.id === section.id) seekSong(section.start);
-    };
-    if (songSource.audio.readyState) cue();
-    else songSource.audio.addEventListener("loadedmetadata", cue, { once: true });
-    await analyzeEdit(true);
-  }
+  if (loaded && section && selectedSection()?.id === section.id) section.audioPath = loaded.path;
   draftClient.queue();
   return loaded;
 }
@@ -1007,21 +1146,46 @@ async function requestWorkingSong(value, { newSection = false } = {}) {
   const path = value.trim();
   const previous = workingAudioPath();
   const section = selectedSection();
+  if ($("editor-confirmation").open) {
+    $("audio").value = previous;
+    return;
+  }
   if (audioRecovery) return loadEditorSong(path, section);
   if (state.busy) {
     $("audio").value = previous;
     return;
   }
   if (path === previous && songSource.current()) return;
-  if (path !== previous && hasWorkingEdits() && !confirmDraftReplacement()) {
+  if (path !== previous && hasWorkingEdits() && !await confirmEditorAction(
+    "Change the soundtrack? Save your current project first to keep this working timeline.", "Change soundtrack",
+  )) {
     $("audio").value = previous;
     return;
   }
-  $("audio").value = path;
   if (section && newSection) {
-    showSections();
-    return applySection(null);
+    setBusy(true);
+    try {
+      if (!await window.flushAutoContentDraft()) {
+        message($("status"), "Finish saving the current edit before opening another song.", true);
+        return null;
+      }
+      showSections();
+      $("audio").value = path;
+      const loaded = await loadEditorSong(path, null, { preserveCurrent: true });
+      if (!loaded) {
+        showSections(section.id);
+        return null;
+      }
+      rememberApprovedSection(null);
+      lyricBox.load(null);
+      batch.setSection(null);
+      flagChanged();
+      return loaded;
+    } finally {
+      setBusy(false);
+    }
   }
+  $("audio").value = path;
   return loadEditorSong(path, section, { preserveCurrent: true });
 }
 
@@ -1175,7 +1339,7 @@ async function placeClip(id, dropTime) {
     if (!placed) return;
     editHistory.discard("cuts");
     state.edit = { id: analysisId, ...result, cutSource, sourceFootage: media.footage,
-      cutStart: result.start, sectionId: result.sectionId || media.sectionId };
+      cutStart: result.start, sectionId: result.sectionId || selectedSection()?.id };
     commitCutTrack(placed.plan, placed.index, { action: "add", previousSelection: null });
     seekSong(result.start + placed.time);
   } catch (error) {
@@ -1189,13 +1353,16 @@ function lyricsScope() {
   return $("lyrics-scope-excerpt").checked ? "excerpt" : "song";
 }
 
+function sectionMatchesRange(section, range) {
+  return Boolean(section && range && Math.abs(range.start - section.start) < 1e-6
+    && Math.abs(range.end - (section.start + section.duration)) < 1e-6);
+}
+
 function mediaInputs() {
   const audio = $("audio").value.trim();
   const footage = parseFootage($("footage").value);
-  const section = selectedSection();
-  if (section) return { sectionId: section.id, sectionRevision: section.revision, audio, footage };
-  const lyricsMode = $("lyrics-mode").value;
   const range = songSource.range();
+  const lyricsMode = $("lyrics-mode").value;
   return {
     audio, footage, start: range?.start, duration: range ? range.end - range.start : null, lyricsMode,
     ...(lyricsMode === "paste" ? { lyricsScope: lyricsScope(), lyricsText: $("lyrics-text").value } : {}),
@@ -1207,9 +1374,10 @@ function currentCutSource(audio = $("audio").value.trim(), footage = parseFootag
 }
 
 function currentLyricsKey() {
-  const { audio, lyricsMode, lyricsScope, lyricsText, sectionId, sectionRevision } = mediaInputs();
-  const vocal = sectionId ? null : $("vocal-audio").value.trim();
-  return JSON.stringify([audio, lyricsMode, lyricsScope, lyricsText, sectionId, sectionRevision, vocal]);
+  const section = selectedSection();
+  if (section) return JSON.stringify([$("audio").value.trim(), section.id, section.revision]);
+  const { audio, lyricsMode, lyricsScope, lyricsText } = mediaInputs();
+  return JSON.stringify([audio, lyricsMode, lyricsScope, lyricsText, $("vocal-audio").value.trim()]);
 }
 
 function sourceTime() {
@@ -1217,13 +1385,12 @@ function sourceTime() {
   return songSource.audio.readyState ? songSource.audio.currentTime : null;
 }
 
-function seekSong(seconds) {
+function seekSong(seconds, duringRecording = false) {
   const source = songSource.current();
   const audio = songSource.audio;
-  if (!source || !audio.readyState) return false;
+  if (!source || !audio.readyState || (manualLyricPlacement.isRecording() && !duringRecording)) return false;
   if (lookAudition !== null) setLookAudition(false);
   audio.currentTime = Math.max(0, Math.min(seconds, source.duration));
-  lyricTimeline.updatePlayback();
   paintPreview();
   if (!restoringDraft) rememberDraftSource();
   draftClient.queue();
@@ -1234,8 +1401,8 @@ function updateTimelineTransport() {
   timelinePlay.disabled = state.busy || sourceTime() === null;
   timelinePlay.textContent = songSource.audio.paused ? "Play" : "Pause";
   timingReview.update();
-  lyricTimeline.updatePlayback();
   paintPreview();
+  manualLyricPlacement.transportChanged({ reachedOut: songSource.audio.ended });
 }
 
 function pauseMedia() {
@@ -1253,7 +1420,9 @@ async function togglePlayback() {
   if (lookAudition !== null) setLookAudition(false);
   try {
     const range = songSource.range();
-    if (audio.ended || (range?.placed && (audio.currentTime < range.start || audio.currentTime >= range.end))) {
+    const recording = manualLyricPlacement.isRecording();
+    const outsideRange = range?.placed && (audio.currentTime < range.start || audio.currentTime >= range.end - mediaClockTolerance);
+    if (!recording && (audio.ended || outsideRange)) {
       seekSong(range?.start ?? 0);
     }
     timingReview.beforePlay();
@@ -1265,6 +1434,7 @@ async function togglePlayback() {
 }
 
 function syncSong(song) {
+  if (song !== state.timelineSong) manualLyricPlacement.cancel();
   pauseMedia();
   if (song && !restoringDraft && state.recording !== song.path) {
     timingReview.reset();
@@ -1297,7 +1467,31 @@ function syncSong(song) {
   draftClient.queue();
 }
 
+function prepareExcerptMove(current, next) {
+  if (retainedPlan) throw new Error("Relink the original clips before moving the whole excerpt.");
+  const edit = state.edit;
+  const coverage = state.lyricsCoverage;
+  const moved = planExcerptRelocation({
+    current, next, duration: songSource.current().duration, cuts: cutsInRange()?.cuts,
+    words: lyrics.readTimedWords(), coverage,
+  });
+  const previousPicture = moved.picture ? { cutStart: edit.cutStart, cuts: edit.cuts } : null;
+  const apply = (picture, timedWords, lyricCoverage) => {
+    if (picture && state.edit === edit) Object.assign(edit, picture);
+    if (!timedWords.length) return;
+    const available = new Set(lyrics.readTimedWords().map(({ id }) => id));
+    if (!timedWords.every(({ id }) => available.has(id))) return;
+    state.lyricsCoverage = lyricCoverage;
+    lyrics.commitTiming(timedWords, { record: false, preserveReview: true });
+  };
+  return {
+    undo: () => apply(previousPicture, moved.before, coverage),
+    redo: () => apply(moved.picture, moved.after, moved.coverage),
+  };
+}
+
 function syncRange(range, boundsChanged = true) {
+  if (boundsChanged) manualLyricPlacement.cancel();
   lyricTimeline.setRange(range);
   message(timelineNotice, "");
   if (boundsChanged) {
@@ -1358,6 +1552,7 @@ function lookPhraseRange(words, range, settings, wordId) {
 }
 
 function setLookAudition(active) {
+  if (active && manualLyricPlacement.isRecording()) return;
   const button = $("audition-look");
   const audio = songSource.audio;
   const previous = lookAudition;
@@ -1403,24 +1598,33 @@ function paintPreview() {
   let pictureTime = time;
   if (range?.placed && time !== null) {
     const pastEnd = time >= range.end;
-    if (!looping && !audio.paused && !audio.seeking && (time < range.start || pastEnd)) {
+    const beforeIn = time < range.start && !manualLyricPlacement.isRecording();
+    if (!looping && !audio.paused && !audio.seeking && (beforeIn || pastEnd)) {
       if (pastEnd) audio.pause();
       time = pastEnd ? range.end : range.start;
       audio.currentTime = time;
+      // The media clock can round the seek below Out even though we reached it.
+      if (pastEnd) manualLyricPlacement.transportChanged({ reachedOut: true });
     }
     pictureTime = time;
-    if (time >= range.start && time <= range.end) {
+    if (time >= range.start && time <= range.end + mediaClockTolerance) {
       // Out is exclusive in the render plan, even when the playhead rests on it.
       const lastFrame = Math.max(0, clipFrame(range.end - range.start) - 1);
       pictureTime = Math.min(time, range.start + lastFrame / clipFPS);
     }
   }
   const playing = !audio.paused;
+  lyricTimeline.updatePlayback(time);
   const sampleStarted = lookAudition?.sampleStarted;
-  const captionTime = sampleStarted === undefined ? (pictureTime === null || !range ? null : pictureTime - range.start)
+  const parkedAtOut = range?.placed && !playing && time !== null && Math.abs(time - range.end) <= mediaClockTolerance;
+  const lyricTime = parkedAtOut ? pictureTime : time;
+  // The browser can truncate a seek to microseconds. Keep the held export frame exact at Out.
+  const seekTolerance = parkedAtOut ? 0 : mediaClockTolerance;
+  const captionTime = sampleStarted === undefined ? (lyricTime === null || !range ? null : lyricTime - range.start + seekTolerance)
     : (performance.now() - sampleStarted) / 1000 % auditionDuration;
   liveLyrics.render(captionTime);
-  clipPreview.render(pictureTime === null || previewStart === null ? null : pictureTime - previewStart, playing, audio.playbackRate);
+  clipPreview.render(pictureTime === null || previewStart === null ? null : pictureTime - previewStart,
+    playing && pictureTime === time, audio.playbackRate);
   if ((playing || sampleStarted !== undefined) && !previewAnimation) {
     previewAnimation = requestAnimationFrame(() => {
       previewAnimation = 0;
@@ -1444,7 +1648,7 @@ function syncBoxSample(settings) {
 function syncLiveLyrics() {
   const settings = getSettings();
   syncBoxSample(settings);
-  $("audition-look").disabled = state.busy || settings.captions === "off";
+  $("audition-look").disabled = state.busy || manualLyricPlacement.isRecording() || settings.captions === "off";
   if (lookAudition?.sampleStarted !== undefined) {
     liveLyrics.set({ words: auditionWords, settings, duration: auditionDuration });
     paintPreview();
@@ -1522,6 +1726,85 @@ function cutsInRange() {
   return { start, duration, cuts: fitClipPlan(cuts, footage, start - cutStart, duration) };
 }
 
+function showVideoStyle(index, activate = false) {
+  finishProjectFootageGesture();
+  const cut = Number.isInteger(index) ? cutsInRange()?.cuts[index] : null;
+  const separated = cut?.footageLook !== undefined;
+  videoStyleClip = separated ? index : null;
+  const name = separated ? state.edit.footage.find(({ id }) => id === cut.file)?.name : "";
+  $("video-style-label").textContent = separated ? ["Clip style", name].filter(Boolean).join(" · ") : "Project video style";
+  $("video-style-project").hidden = !separated;
+  footageControls.load(separated ? cut.footageLook : projectFootageLook);
+  if (activate && cut?.file != null) {
+    showProjectStyle();
+    $("inspector-style").open = true;
+    const tab = $("style-video-tab");
+    if (tab.getAttribute("aria-selected") !== "true") selectStyleTab(tab);
+  }
+}
+
+function changeVideoStyle(commit) {
+  if (state.busy) return;
+  const look = footageControls.get();
+  if (videoStyleClip === null) {
+    projectFootageGesture ??= { before: projectFootageLook };
+    projectFootageLook = look;
+    $("output-actions").hidden = true;
+    clipPreview.setLook(projectFootageLook);
+    draftClient.queue();
+    if (commit) finishProjectFootageGesture();
+    return;
+  }
+  const index = videoStyleClip;
+  const plan = cutsInRange();
+  if (plan?.cuts[index]?.footageLook === undefined) {
+    showVideoStyle(null);
+    return;
+  }
+  const cuts = [...plan.cuts];
+  cuts[index] = { ...cuts[index], footageLook: look ?? {} };
+  if (commit) commitCutTrack(cuts, index, { action: "clip-style", previousSelection: index });
+  else syncCutPlan(cuts);
+}
+
+function finishProjectFootageGesture() {
+  if (!projectFootageGesture) return;
+  const { before } = projectFootageGesture;
+  projectFootageGesture = null;
+  const after = projectFootageLook;
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const restore = (look) => {
+    projectFootageLook = look;
+    if (videoStyleClip === null) footageControls.load(look);
+    $("output-actions").hidden = true;
+    clipPreview.setLook(look);
+    draftClient.queue();
+  };
+  editHistory.record("video-style", {
+    label: "change project video style", undo: () => restore(before), redo: () => restore(after),
+  });
+}
+
+function editClipStyle(action, index) {
+  if (state.busy) return;
+  const plan = cutsInRange();
+  const current = plan?.cuts[index];
+  if (current?.file == null) return;
+  const cuts = [...plan.cuts];
+  const cut = cuts[index] = { ...current };
+  if (action === "separate") {
+    cut.footageLook ??= { ...projectFootageLook };
+  } else {
+    delete cut.footageLook;
+  }
+  if (!commitCutTrack(cuts, index, { action, previousSelection: index, clipStyle: true })) return;
+  showVideoStyle(index, true);
+  const time = sourceTime();
+  if (time !== null && (time < plan.start + cut.start || time >= plan.start + cut.end)) {
+    seekSong(plan.start + cut.start + .5 / clipFPS);
+  }
+}
+
 function syncCutPlan(draft = null) {
   const plan = cutsInRange();
   if (!draft) showClipCatalogue(plan);
@@ -1529,6 +1812,7 @@ function syncCutPlan(draft = null) {
     if (cutLanePlan !== null) lyricTimeline.setCuts();
     if (previewPlan !== null) clipPreview.clear();
     cutLanePlan = previewPlan = previewStart = null;
+    if (videoStyleClip !== null) showVideoStyle(null);
     updateReviewInfo(lyrics.readTimedWords().length);
     message($("preview-note"), "");
     paintPreview();
@@ -1542,6 +1826,7 @@ function syncCutPlan(draft = null) {
     if (laneKey !== cutLanePlan) {
       lyricTimeline.setCuts(cuts, { start, footage });
       cutLanePlan = laneKey;
+      if (videoStyleClip !== null) showVideoStyle(lyricTimeline.selectedClip());
       updateReviewInfo(lyrics.readTimedWords().length);
     }
   }
@@ -1555,22 +1840,25 @@ function syncCutPlan(draft = null) {
   paintPreview();
 }
 
-const cutEditLabels = { reorder: "reorder shots", roll: "roll cut", slip: "slip shot", slide: "slide shot",
-  split: "split shot", trim: "trim shot", replace: "replace shot", add: "add clip", delete: "delete clip" };
+const cutEditLabels = { move: "move clips", roll: "roll cut", slip: "slip shot", slide: "slide shot",
+  split: "split shot", trim: "trim shot", replace: "replace shot", add: "add clip", delete: "delete clip",
+  "clip-style": "change clip style", separate: "separate clip style", reset: "return to project style" };
 
-function commitCutTrack(cuts, nextSelection, { action, previousSelection }) {
+function commitCutTrack(cuts, nextSelection, { action, previousSelection, selections, previousSelections, clipStyle = false }) {
   const plan = cutsInRange();
   if (!plan) return false;
   if (JSON.stringify(cuts) === JSON.stringify(plan.cuts)) return true;
   const edit = state.edit;
-  const before = { start: edit.cutStart, cuts: edit.cuts, selected: previousSelection };
-  const after = { start: plan.start, cuts: cuts.map((cut) => ({ ...cut })), selected: nextSelection };
-  const restore = ({ start, cuts: shots, selected }) => {
+  const before = { start: edit.cutStart, cuts: edit.cuts, selected: previousSelection, indices: previousSelections };
+  const after = { start: plan.start, cuts: cuts.map((cut) => ({ ...cut })), selected: nextSelection, indices: selections };
+  const restore = ({ start, cuts: shots, selected, indices }) => {
     if (state.edit !== edit) return false;
+    const editingClipStyle = clipStyle || videoStyleClip !== null;
     edit.cutStart = start;
     edit.cuts = shots;
     flagChanged();
-    lyricTimeline.setSelectedCut(selected);
+    lyricTimeline.setSelectedCut(selected, indices);
+    if (editingClipStyle) showVideoStyle(selected);
     return true;
   };
   restore(after);
@@ -1612,6 +1900,39 @@ function updateSubtitleDownload(words) {
   $("download-srt").disabled = state.busy || !songSource.current() || !range?.placed ||
     (selectedSection() && state.lyricsKey !== currentLyricsKey()) ||
     !(words ?? lyrics.readTimedWords()).some((word) => word.start < range.end && word.end > range.start);
+}
+
+function updateSavedLyricsControls() {
+  const select = $("saved-lyrics-select");
+  select.disabled = state.busy || !state.savedLyrics.length;
+  $("save-selected-lyrics").disabled = state.busy || !songSource.current() || !lyricTimeline.getStyleSelection().length;
+  const insert = $("insert-saved-lyrics");
+  insert.disabled = state.busy || !songSource.range()?.placed || !select.value;
+  insert.draggable = !insert.disabled;
+}
+
+function showSavedLyrics(groups, selected = "") {
+  state.savedLyrics = groups;
+  const select = $("saved-lyrics-select");
+  select.replaceChildren(new Option(groups.length ? "Choose a group" : "No saved lyrics", ""),
+    ...groups.map(({ id, name }) => new Option(name, id)));
+  select.value = selected;
+  updateSavedLyricsControls();
+}
+
+function insertSavedLyrics(id, time = sourceTime()) {
+  if (state.busy) return;
+  const group = state.savedLyrics.find((entry) => entry.id === id);
+  if (!group) return;
+  try {
+    pauseMedia();
+    lyrics.insertGroup(group.words, time);
+    message($("word-notice"), "Inserted " + group.name + ".");
+    message(timelineNotice, "");
+  } catch (error) {
+    message($("word-notice"), error.message, true);
+    message(timelineNotice, error.message, true);
+  }
 }
 
 function downloadSubtitles() {
@@ -1661,7 +1982,8 @@ async function exportEdit(plan, words, settings) {
 }
 
 async function analyzeEdit(lyricsOnly = false, regenerate = false) {
-  if (state.busy || !songSource.current() || !songSource.range()?.placed) return;
+  const song = songSource.current();
+  if (state.busy || !song || !songSource.range()?.placed) return;
   const media = mediaInputs();
   const settings = getSettings();
   if (!lyricsOnly && !media.footage.length) {
@@ -1669,12 +1991,11 @@ async function analyzeEdit(lyricsOnly = false, regenerate = false) {
     return;
   }
   const key = currentLyricsKey();
-  const needsAlignment = lyricsOnly && !media.sectionId;
-  if (needsAlignment && !state.modelReady) {
+  if (lyricsOnly && !state.modelReady) {
     if (await offerLyricModel()) await analyzeEdit(true);
     return;
   }
-  if (needsAlignment && media.lyricsMode === "paste" && !media.lyricsText.trim()) {
+  if (lyricsOnly && media.lyricsMode === "paste" && !media.lyricsText.trim()) {
     message($("status"), "Paste the lyrics before starting alignment.", true);
     $("lyrics-text").focus();
     return;
@@ -1689,9 +2010,9 @@ async function analyzeEdit(lyricsOnly = false, regenerate = false) {
     if (lyricsOnly) {
       Object.assign(request, { lyricsOnly: true, footage: [] });
       const vocal = $("vocal-audio").value.trim();
-      if (needsAlignment && vocal) request.vocalAudio = vocal;
-    } else if (!media.sectionId) {
-      request.songId = songSource.current().id;
+      if (vocal) request.vocalAudio = vocal;
+    } else {
+      request.songId = song.id;
       if (regenerate && state.edit?.cuts.length) {
         const current = cutsInRange();
         request.regenerateFrom = { id: state.edit.id, ...(current ? { cuts: current.cuts } : {}) };
@@ -1701,26 +2022,67 @@ async function analyzeEdit(lyricsOnly = false, regenerate = false) {
       delete request.lyricsText;
     }
     const { id, result } = await runJob("/api/analyze", request);
-    if (needsAlignment) setEngineStatus("Local engine");
+    if (lyricsOnly) setEngineStatus("Local engine");
     const section = selectedSection();
-    if (media.sectionId && section?.id === media.sectionId) section.audioPath = media.audio;
     showWarnings(result.warnings || []);
-    if (needsAlignment && !result.words.length) {
+    if (lyricsOnly && !result.words.length) {
       message($("status"), "No lyrics were timed. Try Paste lyrics, use a vocal stem, or adjust In and Out.");
       return;
     }
     if (!lyricsOnly) {
-      editHistory.discard("cuts");
-      state.edit = { id, ...result, cutSource, sourceFootage: media.footage, cutStart: result.start,
-        sectionId: result.sectionId || media.sectionId };
-      retainedPlan = retainedFootage = null;
-      recoveryNote = "";
+      const before = {
+        edit: state.edit, plan: retainedPlan, footage: retainedFootage, note: recoveryNote,
+        selected: lyricTimeline.selectedClip(), selections: lyricTimeline.selectedClips(), styleClip: videoStyleClip,
+      };
+      const after = {
+        edit: { id, ...result, cutSource, sourceFootage: media.footage, cutStart: result.start,
+          sectionId: result.sectionId || section?.id },
+        plan: null, footage: null, note: "", selected: null, selections: [], styleClip: null,
+      };
+      const restore = (snapshot) => {
+        if (songSource.current() !== song) return false;
+        state.edit = snapshot.edit;
+        retainedPlan = snapshot.plan;
+        retainedFootage = snapshot.footage;
+        recoveryNote = snapshot.note;
+        flagChanged();
+        lyricTimeline.setSelectedCut(snapshot.selected, snapshot.selections);
+        showVideoStyle(snapshot.styleClip);
+        updateDraftRecovery();
+        updateInputMode();
+        return true;
+      };
+      restore(after);
+      editHistory.record("cuts", {
+        label: before.edit?.cuts.length ? "regenerate video" : "generate video",
+        undo: () => restore(before), redo: () => restore(after),
+      });
     }
-    if (lyricsOnly || (media.sectionId && state.lyricsKey !== key)) {
-      editHistory.discard("lyrics");
+    if (lyricsOnly) {
+      const snapshot = () => ({
+        rows: lyrics.snapshot(), key: state.lyricsKey, coverage: state.lyricsCoverage,
+        note: $("lyrics-note").textContent,
+      });
+      const before = snapshot();
       state.lyricsKey = key;
       state.lyricsCoverage = { start: result.start, end: result.start + result.duration };
       loadTimedLyrics(result);
+      const after = snapshot();
+      const restore = (saved) => {
+        if (songSource.current() !== song) return false;
+        state.lyricsCoverage = saved.coverage;
+        state.lyricsKey = saved.key;
+        lyrics.restoreSnapshot(saved.rows);
+        state.lyricsKey = saved.key;
+        $("lyrics-note").textContent = saved.note;
+        updateInputMode();
+        draftClient.queue();
+        return true;
+      };
+      editHistory.record("lyrics", {
+        label: before.coverage ? "regenerate lyrics" : "generate lyrics",
+        undo: () => restore(before), redo: () => restore(after),
+      });
     }
     updateReviewInfo(lyrics.readTimedWords().length);
     setBusy(true);
@@ -1755,8 +2117,27 @@ form.addEventListener("submit", (event) => {
 });
 $("time-lyrics").addEventListener("click", () => void analyzeEdit(true));
 $("download-srt").addEventListener("click", downloadSubtitles);
+$("saved-lyrics-select").addEventListener("change", updateSavedLyricsControls);
+$("save-selected-lyrics").addEventListener("click", () => {
+  if ($("save-selected-lyrics").disabled) return;
+  lyricGroupToSave = lyrics.copySelection(lyricTimeline.getStyleSelection());
+  if (lyricGroupToSave.length) showSectionDialog("lyrics");
+});
+$("insert-saved-lyrics").addEventListener("click", () => insertSavedLyrics($("saved-lyrics-select").value));
+$("insert-saved-lyrics").addEventListener("dragstart", (event) => {
+  if ($("insert-saved-lyrics").disabled) {
+    event.preventDefault();
+    return;
+  }
+  event.dataTransfer.effectAllowed = "copy";
+  event.dataTransfer.setData(savedLyricsDragType, $("saved-lyrics-select").value);
+});
 $("undo-edit").addEventListener("click", () => applyHistory("undo"));
 $("redo-edit").addEventListener("click", () => applyHistory("redo"));
+document.addEventListener("keydown", (event) => {
+  if (manualLyricPlacement.isActive() || lyricTimeline.isEditing() || document.querySelector("dialog[open]")) return;
+  lyrics.handleLineShortcut(event);
+});
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.repeat || event.altKey || !(event.ctrlKey || event.metaKey)
     || event.target.isContentEditable || event.target.closest?.("input, textarea, select")) return;
@@ -1787,7 +2168,7 @@ $("render").addEventListener("click", async () => {
   }
 });
 
-for (const event of ["loadedmetadata", "emptied", "play", "pause", "ended", "seeked", "timeupdate"]) {
+for (const event of ["loadedmetadata", "emptied", "play", "pause", "ended", "seeking", "seeked", "timeupdate"]) {
   songSource.audio.addEventListener(event, updateTimelineTransport);
 }
 songSource.audio.addEventListener("pause", draftClient.queue);
@@ -1808,16 +2189,12 @@ $("review").addEventListener("input", ({ target }) => {
   if (target.closest("#words") && !target.classList.contains("word-line")) lyricsChanged();
 });
 $("lyrics-text").addEventListener("input", flagChanged);
-$("lineSpacing").addEventListener("input", () => {
-  if (!validCaptionNumber($("lineSpacing"))) return;
-  state.lineSpacingSet = true;
-  updateCaptionStyle();
-});
 
 function applyCaptionControl(field) {
   const control = $(field);
   if (control.disabled || (control.type === "number" && !validCaptionNumber(control))) return;
   if (applyWordStyleControl(field)) return;
+  if (field === "lineSpacing") state.lineSpacingSet = true;
   if (Object.hasOwn(styleDefaults, field)) state.styleOverrides.add(field);
   updateCaptionStyle();
 }
@@ -1828,7 +2205,7 @@ function finishCaptionControl() {
 
 for (const field of wordStyleFields) {
   const control = $(field);
-  if (field === "font" || field === "letterCase") {
+  if (field === "font" || field === "letterCase" || field === "layout") {
     control.addEventListener("change", () => {
       if (!wordStyleScope) return;
       applyCaptionControl(field);
@@ -1863,6 +2240,7 @@ for (const field of wordStyleFields) {
   control.addEventListener("change", finishCaptionControl);
 }
 $("word-style-project").addEventListener("click", showProjectStyle);
+$("video-style-project").addEventListener("click", () => showVideoStyle(null));
 $("audition-look").addEventListener("click", () => setLookAudition(lookAudition === null));
 
 const fontBrowser = $("font-browser");
@@ -1990,13 +2368,14 @@ for (const option of skinOptions) {
     }
   });
 }
+$("project-new").addEventListener("click", () => void newProject());
 $("project-open").addEventListener("click", () => void openProject());
 $("project-save").addEventListener("click", () => void saveProject());
 window.addEventListener("pywebviewready", () => void connectProjectControls());
 void connectProjectControls();
 document.addEventListener("keydown", (event) => {
   if (event.ctrlKey === event.metaKey || event.altKey || event.defaultPrevented || event.isComposing
-    || $("project-controls").hidden) return;
+    || $("project-controls").hidden || $("editor-confirmation").open) return;
   const key = event.key.toLowerCase();
   if (key === "s" || (key === "o" && !event.shiftKey)) {
     event.preventDefault();
@@ -2011,7 +2390,7 @@ document.addEventListener("change", ({ target }) => {
   if (wordStyleScope && wordStyleFields.includes(target.id)) return;
   if (target.id === "accent" || target.id === "lineSpacing" || Object.hasOwn(styleDefaults, target.id)) return;
   if (target.id === "section-select") {
-    requestWorkingSection(selectedSection());
+    void requestWorkingSection(selectedSection());
   } else if (target.id === "audio") {
     void requestWorkingSong(target.value);
   } else if (target.id === "footage" && retainedPlan && !audioRecovery) {
@@ -2110,40 +2489,77 @@ window.addEventListener("auto-content-song-drop", ({ detail: paths }) => {
   void requestWorkingSong(paths[0], { newSection: true });
 });
 
-$("section-new").addEventListener("click", () => requestWorkingSection(null));
+$("section-new").addEventListener("click", () => showSectionDialog("create"));
 $("section-delete").addEventListener("click", deleteWorkingSection);
+let sectionDialogMode = null;
 let sectionToRename = null;
-function showSectionDialog(section, rename = false) {
-  sectionToRename = rename ? section : null;
-  const action = rename ? "Rename section" : "Save section";
-  $("section-dialog-title").textContent = $("confirm-section").textContent = action;
+let lyricGroupToSave = [];
+const createSectionPrerequisite = "Load a song and place In and Out before creating a section.";
+function showSectionDialog(mode, section = null) {
+  sectionDialogMode = mode;
+  sectionToRename = mode === "rename" ? section : null;
+  const saveLyrics = mode === "lyrics";
+  const action = saveLyrics ? "Save lyrics"
+    : mode === "create" ? "Create section" : mode === "rename" ? "Rename section" : "Save section";
+  $("section-dialog-title").textContent = saveLyrics ? "Save selected lyrics" : mode === "create" ? "New section" : action;
+  $("section-name-label").textContent = saveLyrics ? "Name" : "Section name";
+  $("confirm-section").textContent = action;
   $("section-name").value = section?.name || "";
-  message($("section-notice"), "");
+  const needsRange = mode === "create" && !songSource.range()?.placed;
+  message($("section-notice"), needsRange ? createSectionPrerequisite : "");
   $("section-dialog").showModal();
   $("section-name").focus();
   $("section-name").select();
 }
 $("section-rename").addEventListener("click", () => {
-  if (!$("section-rename").disabled) showSectionDialog(selectedSection(), true);
+  if ($("section-rename").disabled) return;
+  const section = selectedSection();
+  showSectionDialog(section ? "rename" : "create", section);
 });
 $("save-timing").addEventListener("click", () => {
-  if (!$("save-timing").disabled) showSectionDialog(selectedSection());
+  if (!$("save-timing").disabled) showSectionDialog("save", selectedSection());
 });
 $("cancel-section").addEventListener("click", () => $("section-dialog").close());
 $("section-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if ($("confirm-section").disabled || state.busy) return;
+  const name = $("section-name").value.trim();
+  if (sectionDialogMode === "lyrics") {
+    if (!name) {
+      message($("section-notice"), "Name the selected lyrics.", true);
+      return;
+    }
+    $("confirm-section").disabled = true;
+    setBusy(true);
+    try {
+      const { id, groups } = await api("/api/lyric-groups", { name, words: lyricGroupToSave });
+      showSavedLyrics(groups, id);
+      window.sessionStorage.setItem(versionsChangedKey, "true");
+      $("section-dialog").close();
+      message($("word-notice"), "Saved " + name + ".");
+    } catch (error) {
+      message($("section-notice"), error.message, true);
+    } finally {
+      setBusy(false);
+      $("confirm-section").disabled = false;
+    }
+    return;
+  }
   const song = songSource.current();
   const range = songSource.range();
+  const creating = sectionDialogMode === "create";
   const rename = sectionToRename;
-  if ($("confirm-section").disabled || state.busy) return;
-  if (rename ? $("section-rename").disabled : $("save-timing").disabled || !song || !range?.placed) return;
-  const name = $("section-name").value.trim();
+  if (creating && (!song || !range?.placed)) {
+    message($("section-notice"), createSectionPrerequisite, true);
+    return;
+  }
+  if (!creating && (rename ? $("section-rename").disabled : $("save-timing").disabled || !song || !range?.placed)) return;
   if (!name) {
     message($("section-notice"), "Name this song section.", true);
     return;
   }
   $("confirm-section").disabled = true;
-  if (rename) setBusy(true);
+  setBusy(true);
   try {
     if (rename) {
       if (name !== rename.name) {
@@ -2158,20 +2574,24 @@ $("section-form").addEventListener("submit", async (event) => {
       $("section-dialog").close();
       return;
     }
-    const section = selectedSection();
+    const original = selectedSection();
+    const section = creating ? null : original;
     const updating = section && !section.archived;
-    const start = section?.start ?? range.start;
-    const duration = section?.duration ?? range.end - range.start;
+    const start = range.start;
+    const duration = range.end - range.start;
     const plan = cutsInRange();
     const words = wordsInSpan(start, duration, true);
-    if (section && !await batch.flush(section)) {
-      message($("section-notice"), "Batch edits could not be saved. Open Batch review to retry before updating the song timing.", true);
+    const [draftSaved, batchSaved] = await Promise.all([
+      draftClient.flush(), original ? batch.flush(original) : true,
+    ]);
+    if (!draftSaved || !batchSaved) {
+      message($("section-notice"), "Finish saving the current edit before saving this section.", true);
       return;
     }
-    const { id, sections } = await api("/api/sections", {
+    const { id, sections, draftRevision } = await api("/api/sections", {
       ...(updating ? { id: section.id, revision: section.revision } : {}),
       ...(plan ? { analysisId: state.edit.id, cuts: plan.cuts } : {}),
-      name, songId: song.id, start, duration, words,
+      name, songId: song.id, start, duration, words, draftRevision: draftClient.revision(),
       settings: getSettings(), settingsSnapshot: true,
     });
     state.sections = sections;
@@ -2187,12 +2607,13 @@ $("section-form").addEventListener("submit", async (event) => {
     rememberApprovedSection(selected);
     updateInputMode();
     batch.setSection(selected);
+    draftClient.start(draftRevision);
     $("section-dialog").close();
-    message($("status"), "Song section saved.");
+    message($("status"), creating ? "Song section created." : "Song section saved.");
   } catch (error) {
     message($("section-notice"), error.message, true);
   } finally {
-    if (rename) setBusy(false);
+    setBusy(false);
     $("confirm-section").disabled = false;
   }
 });
@@ -2240,7 +2661,7 @@ blankProject = captureProject();
 setBusy(true);
 let offerModelAtStartup = false;
 try {
-  const [result, draft] = await Promise.all([api("/api/state"), api("/api/draft")]);
+  const [result, draft, savedLyrics] = await Promise.all([api("/api/state"), api("/api/draft"), api("/api/lyric-groups")]);
   setSkin(result.skin);
   state.templates = result.templates;
   state.sections = result.sections || [];
@@ -2248,10 +2669,12 @@ try {
   lookPicker.setLooks(builtIns, state.templates);
   showSections();
   blankProject = captureProject();
+  showSavedLyrics(savedLyrics.groups);
   state.modelReady = result.modelReady;
   if (!state.modelReady) setEngineStatus("Lyrics model missing", true);
   openingEditor = editorProjectFingerprint(draft.draft);
   await restoreDraft(draft);
+  editorReady = true;
   offerModelAtStartup = result.modelSetupPrompt;
 } catch (error) {
   setEngineStatus("Engine unavailable", true);
@@ -2262,4 +2685,4 @@ try {
   setBusy(false);
   void refreshClipCatalogue();
 }
-if (offerModelAtStartup) void offerLyricModel();
+if (!await checkProjectRequests() && offerModelAtStartup) void offerLyricModel();

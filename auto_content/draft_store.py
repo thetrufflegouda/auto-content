@@ -57,10 +57,7 @@ def _span(value, label, *, placement=False):
     return span
 
 
-def editor_fields(value):
-    if not isinstance(value, dict):
-        raise ValueError("Send an editor draft to save.")
-    lyrics = value.get("lyrics", [])
+def lyric_rows(lyrics):
     if not isinstance(lyrics, list):
         raise ValueError("Draft lyrics must be a list of rows.")
     words = []
@@ -86,6 +83,13 @@ def editor_fields(value):
         if "styleOverride" in lyric and (style := word_style_override(lyric["styleOverride"])):
             row["styleOverride"] = style
         words.append(row)
+    return words
+
+
+def editor_fields(value):
+    if not isinstance(value, dict):
+        raise ValueError("Send an editor draft to save.")
+    words = lyric_rows(value.get("lyrics", []))
     association = value.get("section")
     if association is not None:
         if (not isinstance(association, dict) or not isinstance(association.get("id"), str)
@@ -173,7 +177,18 @@ def read_draft(conn, root):
     if row is None:
         return 0, None
     revision, raw = row
-    return revision, _map_paths(json.loads(raw), lambda value: _decode_path(value, root))
+    snapshot = json.loads(raw)
+    if snapshot.get("emptyProject") is True:
+        return revision, None
+    return revision, _map_paths(snapshot, lambda value: _decode_path(value, root))
+
+
+def clear_draft(conn, root, revision, settings):
+    # Keep a complete blank snapshot for older builds while retaining the revision after reset.
+    blank = {**editor_fields({}), "settings": settings, "audioFingerprint": None, "plan": None,
+             "emptyProject": True}
+    current, _ = store_draft(conn, root, revision, blank)
+    return current
 
 
 def write_draft(conn, root, revision, draft):

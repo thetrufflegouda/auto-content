@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from ntpath import isreserved
 from pathlib import Path, PureWindowsPath
+from queue import Empty, Queue
 
 from .server import AppSession, LocalServer
 from .worker import AUDIO_SUFFIXES, VIDEO_SUFFIXES
@@ -66,7 +67,7 @@ def _desktop_webview(*, portable=False):
                 "A portable desktop component is missing. Extract the complete Auto Content ZIP into a new folder."
             ) from error
         raise _StartupProblem(
-            "Run Setup Auto Content.cmd to install the desktop dependencies, then open the app again."
+            "Install the desktop dependencies listed in requirements.txt, then open Auto Content again."
         ) from error
 
     # The pinned pywebview release can otherwise select MSHTML even with an explicit GUI preference.
@@ -226,12 +227,13 @@ def _export_filename(hint):
 
 
 class _DesktopBridge:
-    def __init__(self, webview, session):
+    def __init__(self, webview, session, project_requests=None):
         self._webview = webview
         self._session = session
         self._window = None
         self._project_path = None
         self._pending_project = None
+        self._project_requests = project_requests
         self._project_picker_open = threading.Event()
         self._export_directory = None
 
@@ -285,11 +287,55 @@ class _DesktopBridge:
     def project_name(self):
         return self._project_path.name if self._project_path else None
 
-    def choose_project(self):
+    def _set_open_project(self, path):
+        self._project_path = path
+        try:
+            self._window.set_title(f"{path.stem} · Auto Content" if path is not None else "Auto Content")
+        except Exception:
+            _LOG.warning("Could not update the editor window title")
+        return self.project_name()
+
+    def confirm_new_project(self):
+        if self._window is None:
+            return "cancel"
+        return _ask_save_project(self._window, "Save changes before starting a new project?")
+
+    def new_project(self, revision):
+        if self._window is None:
+            return False
+        self._session.new_project(revision)
+        self._pending_project = None
+        self._set_open_project(None)
+        return True
+
+    def project_request_waiting(self):
+        if self._project_requests is not None:
+            return not self._project_requests.empty()
+        return None
+
+    def choose_project(self, requested=False):
         self._pending_project = None
         if self._window is None:
             return None
-        self._pending_project = self._choose_project_path(self._webview.FileDialog.OPEN)
+        if requested:
+            if self._project_requests is None:
+                return None
+            try:
+                self._pending_project = self._project_requests.get_nowait()
+            except Empty:
+                return None
+            if sys.platform == "win32":
+                def activate():
+                    from System.Windows.Forms import FormWindowState
+
+                    native = self._window.native
+                    if native.WindowState == FormWindowState.Minimized:
+                        native.WindowState = FormWindowState.Normal
+                    native.Activate()
+
+                _on_window_thread(self._window, activate)
+        else:
+            self._pending_project = self._choose_project_path(self._webview.FileDialog.OPEN)
         return self._pending_project.name if self._pending_project else None
 
     def save_project(self, revision, save_as=False):
@@ -301,16 +347,14 @@ class _DesktopBridge:
         if path is None:
             return None
         self._session.save_project_file(path, revision)
-        self._project_path = path
-        return path.name
+        return self._set_open_project(path)
 
     def open_project(self, revision):
         path, self._pending_project = self._pending_project, None
         if path is None:
             return None
         self._session.open_project_file(path, revision)
-        self._project_path = path
-        return path.name
+        return self._set_open_project(path)
 
     def choose_export(self, filename=None):
         if self._window is None:
@@ -416,10 +460,10 @@ def _close_with_last_saved_draft(owner):
     ) == 6  # IDYES
 
 
-def _ask_save_project(window):
+def _ask_save_project(window, prompt="Save changes to this project before closing?"):
     if _MACOS:
         choice = _on_mac_main_thread(lambda: _mac_alert(
-            "Save changes to this project before closing?",
+            prompt,
             "",
             ("Save Project", "Don’t Save", "Cancel"),
         ))
@@ -442,7 +486,7 @@ def _ask_save_project(window):
             dialog.ClientSize = Size(420, 104)
             dialog.MaximizeBox = dialog.MinimizeBox = dialog.ShowInTaskbar = False
             message = Label()
-            message.Text = "Save changes to this project before closing?"
+            message.Text = prompt
             message.Location = Point(16, 18)
             message.AutoSize = True
             dialog.Controls.Add(message)
@@ -553,9 +597,9 @@ class _DraftClose:
                 self._pending = False
 
 
-def _window(webview, server, session):
+def _window(webview, server, session, project_requests=None):
     webview.settings["ALLOW_DOWNLOADS"] = True
-    bridge = _DesktopBridge(webview, session)
+    bridge = _DesktopBridge(webview, session, project_requests)
     bridge._window = webview.create_window(
         "Auto Content", server.origin, width=1400, height=920, min_size=(960, 680), js_api=bridge,
     )
@@ -580,19 +624,47 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=0, help="request a loopback port, or use an available port with 0")
     parser.add_argument("--data-dir", type=Path, help="use isolated local state and place exports inside it")
     parser.add_argument("--model-dir", type=Path, help="use a local Whisper model directory")
+    parser.add_argument("--project", type=Path, help="open an Auto Content project")
     args = parser.parse_args(argv)
+    if args.project is not None:
+        if args.project.suffix.lower() != ".acproject":
+            parser.error("Choose an .acproject file.")
+        if args.headless and args.data_dir is None:
+            parser.error("A headless project open requires an explicit --data-dir.")
+        args.project = args.project.absolute()
     stage = "desktop runtime"
     try:
         with ExitStack() as cleanup:
-            webview = None if args.headless else _desktop_webview()
             stage = "application data"
             data_dir, model_dir = args.data_dir, args.model_dir
+            requests = None
+            if (not args.headless and sys.platform == "win32" and data_dir is not None
+                    and os.environ.get("AUTO_CONTENT_INSTALLED") == "1"):
+                from .desktop_projects import WindowsEditorRequests
+
+                try:
+                    channel = WindowsEditorRequests.open(data_dir, args.project)
+                except OSError as error:
+                    raise _StartupProblem("Auto Content could not reach its current editor. "
+                                          "Close other Auto Content windows and try again.") from error
+                if channel is None:
+                    return 0
+                cleanup.callback(channel.close)
+                requests = channel.queue
+            elif not args.headless and args.project is not None:
+                requests = Queue()
+                requests.put_nowait(args.project)
+            stage = "desktop runtime"
+            webview = None if args.headless else _desktop_webview()
+            stage = "application data"
             if _MACOS:
                 data_dir = data_dir or _mac_support_folder()
                 if model_dir is None and not os.environ.get("AUTO_CONTENT_MODEL_DIR"):
                     model_dir = data_dir / "models" / "whisper"
             session = AppSession(data_dir, data_dir / "outputs" if data_dir else None, model_dir)
             cleanup.callback(session.close)
+            if args.headless and args.project is not None:
+                session.open_project_file(args.project, session.draft()["revision"])
             stage = "local connection"
             server = LocalServer(session, args.port)
             cleanup.callback(server.server_close)
@@ -605,7 +677,7 @@ def main(argv=None):
                     server_thread.join(timeout=0.25)
             else:
                 stage = "editor window"
-                _window(webview, server, session)
+                _window(webview, server, session, requests)
             stage = "shutdown"
     except KeyboardInterrupt:
         pass

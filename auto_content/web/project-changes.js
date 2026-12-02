@@ -9,7 +9,7 @@ function cutPlan(plan) {
   if (!plan) return null;
   return {
     cutStart: plan.cutStart, footage: plan.footage,
-    cuts: plan.cuts.map(({ file, start, end, source_start }) => ({ file, start, end, source_start })),
+    cuts: plan.cuts.map(({ file, start, end, source_start, footageLook }) => ({ file, start, end, source_start, footageLook })),
   };
 }
 

@@ -4,11 +4,11 @@ const placementLabels = { "range-in": "Set In point", "range-out": "Set Out poin
 export const maximumExcerptLength = 120;
 
 function savedRange(section) {
-  return { start: section.start, end: section.start + section.duration, locked: true,
+  return { start: section.start, end: section.start + section.duration, locked: false,
     inPlaced: true, outPlaced: true, placed: true };
 }
 
-export function createSongSource({ runJob, message, onSource, onRange, onEdit = () => {} }) {
+export function createSongSource({ runJob, message, onSource, onRange, onEdit = () => {}, moveExcerpt = () => null }) {
   const audio = $("song-audio");
   const pathField = $("audio");
   const startField = $("start");
@@ -18,6 +18,7 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
   let song = null;
   let selection = null;
   let verifiedSection = null;
+  let rangeContext = 0;
   let generation = 0;
   let pending = null;
 
@@ -47,51 +48,62 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
     return { start, end: Math.min(end, duration) };
   }
 
-  function updateRange(next) {
+  function updateRange(next, updateTimeline) {
     const previous = selection;
     selection = next ? { ...next } : null;
+    try {
+      updateTimeline?.();
+    } catch (error) {
+      selection = previous;
+      throw error;
+    }
     renderFields();
     if (selection) onRange(selection, previous?.start !== selection.start || previous?.end !== selection.end);
   }
 
   function setRange(next, placement = "range-move") {
     const source = current();
-    if (!source || selection?.locked) return false;
-    const approvedSection = verifiedSection;
+    if (!source) return false;
+    const context = rangeContext;
     const { start, end } = checkedRange(next, source.duration);
     const previous = { ...selection };
     const inPlaced = previous.inPlaced || placement !== "range-out";
     const outPlaced = previous.outPlaced || placement !== "range-in";
     const updated = { start, end, locked: false, inPlaced, outPlaced, placed: inPlaced && outPlaced };
-    updateRange(updated);
+    const moving = placement === "range-move" && previous.placed && previous.start !== start &&
+      Math.abs((end - start) - (previous.end - previous.start)) < 1e-7;
+    const timeline = moving ? moveExcerpt(previous, updated) : null;
+    updateRange(updated, timeline?.redo);
     if (previous.start !== start || previous.end !== end ||
         previous.inPlaced !== inPlaced || previous.outPlaced !== outPlaced) {
-      const restore = (range) => {
-        if (current() !== source || verifiedSection !== approvedSection || selection?.locked) return false;
-        updateRange(range);
+      const restore = (range, updateTimeline) => {
+        if (current() !== source || rangeContext !== context) return false;
+        updateRange(range, updateTimeline);
         return true;
       };
       onEdit({
         label: placementLabels[placement] ?? placementLabels["range-move"],
-        undo: () => restore(previous),
-        redo: () => restore(updated),
+        undo: () => restore(previous, timeline?.undo),
+        redo: () => restore(updated, timeline?.redo),
       });
     }
     return true;
   }
 
   function applySelection(section) {
+    if (section && !current()) return;
+    rangeContext += 1;
     if (section) {
-      if (!current()) return;
       // The editor also calls this immediately after saving the active, analyzed recording.
       verifiedSection = { id: section.id, revision: section.revision };
       updateRange(savedRange(section));
     } else {
-      updateRange(selection ? { ...selection, locked: false } : null);
+      updateRange(selection);
     }
   }
 
   function unload() {
+    rangeContext += 1;
     song = selection = verifiedSection = null;
     audio.pause();
     audio.removeAttribute("src");
@@ -138,7 +150,7 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
         song = { ...result, id, path: source };
         verifiedSection = request.section ? { id: request.section.id, revision: request.section.revision } : null;
         const { inPlaced = false, outPlaced = false } = draft?.range || {};
-        selection = restoredRange ? { ...restoredRange, locked: Boolean(section), inPlaced, outPlaced, placed: inPlaced && outPlaced }
+        selection = restoredRange ? { ...restoredRange, locked: false, inPlaced, outPlaced, placed: inPlaced && outPlaced }
           : section ? savedRange(section) : { start: 0, end: Math.min(initialLength, song.duration), locked: false,
             inPlaced: false, outPlaced: false, placed: false };
         renderFields();

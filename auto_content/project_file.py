@@ -9,6 +9,8 @@ from tempfile import NamedTemporaryFile
 
 from .batch_store import _map_paths as _map_batch_paths, batch_fields
 from .draft_store import _map_paths, _number, _text, draft_paths, editor_fields, map_plan_paths
+from .footage_style import cut_footage_look
+from .lyric_group_store import lyric_group_fields
 from .render import FPS, _frame_count
 from .version_store import map_version_drafts, version_fields
 
@@ -18,6 +20,7 @@ _VERSION = 1
 _BATCH_VERSION = 2
 _TIMELINE_VERSION = 3
 _SECTION_VERSION = 4
+_PROJECT_EDITOR_VERSION = 5
 _MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -135,7 +138,11 @@ def _plan(raw, section=None, *, allow_gaps=True):
         source = _number(cut.get("source_start"), "cut source start")
         if file is None and source != 0:
             raise ValueError("A timeline gap must start at zero in its source.")
-        checked_cuts.append({"file": file, "start": start, "end": end, "source_start": source})
+        clip = {"file": file, "start": start, "end": end, "source_start": source}
+        look = cut_footage_look(cut)
+        if look is not None:
+            clip["footageLook"] = look
+        checked_cuts.append(clip)
 
     duration = _number(raw.get("duration"), "analyzed excerpt length")
     if not 0 < duration <= 120 + 1 / FPS:
@@ -233,12 +240,12 @@ def _version_snapshots(raw_draft, versions, decode, bundles, *, require_sections
         return _snapshot(raw, decode, section)
 
     active = snapshot(raw_draft)
-    inactive = map_version_drafts(versions, snapshot)
+    checked_versions = map_version_drafts(versions, snapshot)
     if sections.keys() != attached:
         if require_sections:
             raise ValueError("An embedded song section is not used by any timeline in this project.")
         raise ValueError("The embedded batch belongs to a different saved song section.")
-    return active, inactive
+    return active, checked_versions
 
 
 def _song_section(raw, decode):
@@ -382,7 +389,9 @@ def read_project(path: Path) -> dict:
     if not isinstance(document, dict) or document.get("format") != _FORMAT:
         raise ValueError("This is not an Auto Content project file.")
     version = document.get("version")
-    if type(version) is not int or version not in (_VERSION, _BATCH_VERSION, _TIMELINE_VERSION, _SECTION_VERSION):
+    if type(version) is not int or version not in (
+        _VERSION, _BATCH_VERSION, _TIMELINE_VERSION, _SECTION_VERSION, _PROJECT_EDITOR_VERSION,
+    ):
         raise ValueError("This Auto Content project file version is unsupported.")
     root = path.parent.resolve()
 
@@ -391,15 +400,17 @@ def read_project(path: Path) -> dict:
 
     if version == _VERSION:
         return _snapshot(document.get("draft"), decode)
-    if version == _SECTION_VERSION:
-        sections = _project_sections(document.get("projectSections"), decode)
-        if not sections:
+    if version in (_SECTION_VERSION, _PROJECT_EDITOR_VERSION):
+        sections = _project_sections(document.get("projectSections", []), decode)
+        versions = version_fields(document.get("projectVersions"))
+        if version == _SECTION_VERSION and not sections:
             raise ValueError("The project contains no saved song sections.")
         draft, versions = _version_snapshots(
-            document.get("draft"), version_fields(document.get("projectVersions")), decode,
-            sections, require_sections=True,
+            document.get("draft"), versions, decode, sections, require_sections=True,
         )
         draft.update(projectVersions=versions, projectSections=sections)
+        if version == _PROJECT_EDITOR_VERSION and "lyricGroups" in document:
+            draft["lyricGroups"] = lyric_group_fields(document["lyricGroups"])
         return draft
     if version == _TIMELINE_VERSION:
         batch = (_section_bundle(document["projectBatch"], decode, require_draft=True)
@@ -418,7 +429,8 @@ def read_project(path: Path) -> dict:
     return draft
 
 
-def save_project(path: Path, draft: dict, project_batch=None, *, project_versions=None, project_sections=None) -> None:
+def save_project(path: Path, draft: dict, project_batch=None, *, project_versions=None, project_sections=None,
+                 lyric_groups=None) -> None:
     root = path.parent.resolve()
 
     def encode(value):
@@ -430,14 +442,18 @@ def save_project(path: Path, draft: dict, project_batch=None, *, project_version
     if sections and batch is not None:
         raise ValueError("Save the batch with its song section in the project.")
     versions = version_fields(project_versions) if project_versions is not None else None
-    if sections or (versions is not None and (versions["inactive"] or versions.get("names"))):
+    groups = lyric_group_fields(lyric_groups) if lyric_groups is not None else []
+    if groups or sections or (versions and (versions["inactive"] or versions.get("names") or versions.get("sectionDrafts"))):
         versions = versions or {"active": 1, "inactive": []}
         snapshot, versions = _version_snapshots(
             draft, versions, _local_reference, sections or ([batch] if batch else []),
-            require_sections=bool(sections),
+            require_sections=bool(sections or versions.get("sectionDrafts")),
         )
+        version = _SECTION_VERSION if sections else _TIMELINE_VERSION
+        if groups or versions.get("sectionDrafts"):
+            version = _PROJECT_EDITOR_VERSION
         document = {
-            "format": _FORMAT, "version": _SECTION_VERSION if sections else _TIMELINE_VERSION,
+            "format": _FORMAT, "version": version,
             "draft": _map_paths(snapshot, encode),
             "projectVersions": map_version_drafts(versions, lambda entry: _map_paths(entry, encode)),
         }
@@ -449,6 +465,8 @@ def save_project(path: Path, draft: dict, project_batch=None, *, project_version
         document["projectBatch"] = _encode_section_bundle(batch, encode)
     if sections:
         document["projectSections"] = [_encode_section_bundle(bundle, encode) for bundle in sections]
+    if groups:
+        document["lyricGroups"] = groups
     data = json.dumps(document, allow_nan=False).encode("utf-8")
     if len(data) > _MAX_BYTES:
         raise ValueError("This project file is too large.")

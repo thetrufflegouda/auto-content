@@ -1,7 +1,10 @@
-import { lyricLineNumbers, planLyricLineAssignment, planLyricLineEdits, planLyricWordGrouping } from "./lyric-phrases.js";
+import { captionWordText, groupLyricPhrases, lyricLineNumbers, planLyricJoin, planLyricLineAssignment, planLyricLineEdits, planLyricSelectionGrouping } from "./lyric-phrases.js";
+import { clipFPS } from "./clip-edits.js";
 
 const $ = (id) => document.getElementById(id);
 const wordInputs = (row) => row.querySelectorAll("input:not(.word-line)");
+const recordingBeatTolerance = 0.25;
+const recordingStitchTolerance = 0.5;
 
 function hasTiming(word) {
   return Number.isFinite(word.start) && Number.isFinite(word.end) && word.end > word.start;
@@ -10,7 +13,7 @@ function hasTiming(word) {
 export function createLyricReview({
   timeInput, tableRow, onChange, seek, playhead, getRange,
   getSettings = () => ({}), canEditLines = () => true, canDelete = () => true,
-  onSelection = () => {}, onEdit = () => {},
+  getSelectedWords = () => [], onSelection = () => {}, onEdit = () => {},
 }) {
   let duration = 0;
   let nextTimingId = 0;
@@ -23,9 +26,10 @@ export function createLyricReview({
   const add = $("add-word");
   const wordNotice = $("word-notice");
   const lineActions = [
-    { action: "previous", button: $("lyric-join-previous"), label: "Join previous lyric line" },
-    { action: "separate", button: $("lyric-separate"), label: "Separate lyric word" },
-    { action: "next", button: $("lyric-join-next"), label: "Join next lyric line" },
+    { action: "previous", button: $("lyric-join-previous"), label: "Join previous lyric line", key: "," },
+    { action: "separate", button: $("lyric-separate"), label: "Separate lyric word", key: "/" },
+    { action: "join", button: $("lyric-join"), label: "Join selected lyrics", key: ";" },
+    { action: "next", button: $("lyric-join-next"), label: "Join next lyric line", key: "." },
   ];
 
   function values(row) {
@@ -64,7 +68,8 @@ export function createLyricReview({
   function restoreEdit({ rows, selected }) {
     finishLineDrag();
     const focus = document.activeElement;
-    const focusColumn = body.contains(focus) ? focus.closest("td")?.cellIndex : undefined;
+    const focusedList = body.contains(focus);
+    const focusColumn = focusedList ? focus.closest("td")?.cellIndex : undefined;
     body.replaceChildren();
     const previous = selectedRow;
     selectedRow = null;
@@ -81,6 +86,8 @@ export function createLyricReview({
     if (focusColumn !== undefined) {
       const selector = focus.className === "word-row-break" ? ".word-row-break" : "input, button";
       (target?.cells[focusColumn]?.querySelector(selector) ?? entry).focus({ preventScroll: true });
+    } else if (focusedList && focus.closest("tr") === focus && target) {
+      target.focus({ preventScroll: true });
     }
   }
 
@@ -89,18 +96,24 @@ export function createLyricReview({
     onEdit({ label, undo: () => restoreEdit(before), redo: () => restoreEdit(after) });
   }
 
-  function deleteWord(id, { focusRow = true } = {}) {
+  function deleteWords(ids, { focus = "button" } = {}) {
     if (!canDelete()) return false;
-    const row = Array.from(body.rows).find((item) => item.dataset.timingId === id);
-    if (!row) return false;
+    const selected = new Set(ids);
+    const rows = Array.from(body.rows);
+    const removed = new Set(rows.filter((row) => selected.has(row.dataset.timingId)));
+    if (!removed.size) return false;
     const before = captureEdit();
-    const neighbor = row.nextElementSibling || row.previousElementSibling;
-    if (draggedRow === row || dropTarget?.row === row) finishLineDrag();
-    row.remove();
-    if (selectedRow === row) selectWord(neighbor?.dataset.timingId ?? null, false);
+    const primary = removed.has(selectedRow) ? selectedRow : removed.values().next().value;
+    const index = rows.indexOf(primary);
+    const neighbor = rows.slice(index + 1).find((row) => !removed.has(row))
+      ?? rows.slice(0, index).findLast((row) => !removed.has(row));
+    if (removed.has(draggedRow) || removed.has(dropTarget?.row)) finishLineDrag();
+    for (const row of removed) row.remove();
+    if (removed.has(selectedRow)) selectWord(neighbor?.dataset.timingId ?? null, false);
     onChange();
-    if (focusRow) (neighbor?.querySelector(".word-delete") ?? entry).focus();
-    recordEdit("Delete lyric", before);
+    if (focus === "button") (neighbor?.querySelector(".word-delete") ?? entry).focus();
+    if (focus === "row") (neighbor ?? $("inspector-lyrics").querySelector("summary") ?? add).focus({ preventScroll: true });
+    recordEdit(removed.size > 1 ? "Delete lyrics" : "Delete lyric", before);
     return true;
   }
 
@@ -116,8 +129,9 @@ export function createLyricReview({
   function appendWord(word, index, preservePrecision = false, timingId = String(++nextTimingId)) {
     const number = index + 1;
     const row = tableRow();
+    row.tabIndex = -1;
     row.dataset.timingId = timingId;
-    row.dataset.line = word.line ?? "";
+    row.dataset.line = String(word.line ?? "");
     row.dataset.review = String(Boolean(word.review));
     if (word.styleOverride) wordStyles.set(row, word.styleOverride);
     if (word.breakBefore === true) row.dataset.breakBefore = "true";
@@ -143,6 +157,19 @@ export function createLyricReview({
       if (Number.isFinite(word.end)) end.valueAsNumber = word.end;
     }
     row.addEventListener("focusin", () => selectWord(row.dataset.timingId, false));
+    const canSelectRow = (event) => !event.target.closest("button");
+    row.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !event.shiftKey || !canSelectRow(event)) return;
+      // Keep the starting selection while extending it through an editable field.
+      event.preventDefault();
+      selectWord(row.dataset.timingId, false, { extend: true });
+      row.focus({ preventScroll: true });
+    });
+    row.addEventListener("click", (event) => {
+      if (event.shiftKey || !canSelectRow(event)) return;
+      selectWord(row.dataset.timingId, false, { replace: true });
+      if (!event.target.closest("input")) row.focus({ preventScroll: true });
+    });
     line.addEventListener("focus", () => line.select());
     line.addEventListener("input", () => line.setCustomValidity(""));
     line.addEventListener("change", () => editLineNumber(row, line));
@@ -171,7 +198,7 @@ export function createLyricReview({
     const grip = document.createElement("span");
     grip.className = "word-line-grip";
     grip.draggable = true;
-    grip.title = "Drag into an adjacent line or to a word edge to split the line.";
+    grip.title = "Click to select, or Shift-click to select through this word. Drag to change lines.";
     grip.setAttribute("aria-hidden", "true");
     grip.addEventListener("dragstart", (event) => {
       if (!canEditLines()) {
@@ -189,15 +216,9 @@ export function createLyricReview({
     rowBreak.type = "button";
     rowBreak.className = "word-row-break";
     rowBreak.textContent = "↵";
-    rowBreak.title = "Start a visual row here within the same lyric block";
-    rowBreak.addEventListener("click", () => {
-      if (rowBreak.disabled || !canEditLines()) return;
-      const before = captureEdit();
-      if (row.dataset.breakBefore === "true") delete row.dataset.breakBefore;
-      else row.dataset.breakBefore = "true";
-      onChange();
-      recordEdit("Change visual lyric row", before);
-    });
+    rowBreak.title = "Toggle a visual row break before this word (L)";
+    rowBreak.setAttribute("aria-keyshortcuts", "L");
+    rowBreak.addEventListener("click", () => toggleVisualRowBreak(row));
     wordCell.append(grip, text, rowBreak);
     const mark = document.createElement("span");
     mark.className = "word-timing";
@@ -206,7 +227,7 @@ export function createLyricReview({
     remove.className = "word-delete";
     remove.textContent = "Delete";
     remove.setAttribute("aria-label", "Delete " + word.text.trim());
-    remove.addEventListener("click", () => deleteWord(row.dataset.timingId));
+    remove.addEventListener("click", () => deleteWords([row.dataset.timingId]));
     text.addEventListener("change", () => {
       text.title = text.value;
       remove.setAttribute("aria-label", "Delete " + text.value.trim());
@@ -281,6 +302,126 @@ export function createLyricReview({
     });
   }
 
+  function lyricPhrases() {
+    const { aspect, letterCase } = getSettings();
+    return groupLyricPhrases(readTimedWords(), duration, aspect, (text) => captionWordText(text, letterCase));
+  }
+
+  function copySelection(ids) {
+    const selected = new Set(ids);
+    return lyricPhrases().flatMap((phrase, line) => phrase.flatMap(({ source: { id, ...word } }) =>
+      selected.has(id) ? [{ ...word, line }] : []));
+  }
+
+  function insertGroup(words, time) {
+    const range = getRange();
+    if (!range?.placed || !Number.isFinite(time)) throw new Error("Set In and Out and move the playhead to insert lyrics.");
+    const epsilon = 1e-7;
+    const start = Math.max(time, range.start);
+    const end = start + Math.max(...words.map((word) => word.end));
+    if (time < range.start - epsilon || end > range.end + epsilon) {
+      throw new Error("Move the lyrics so the whole group fits between In and Out.");
+    }
+    if (lyricPhrases().some((phrase) => phrase[0].start < end - epsilon &&
+      phrase.some((word) => word.end > start + epsilon))) {
+      throw new Error("The saved lyrics overlap existing lyrics. Choose an empty part of the timeline.");
+    }
+    insertTimedWords(words.map((word) => ({
+      ...word, start: start + word.start, end: Math.min(range.end, start + word.end),
+    })), "Insert saved lyrics", true);
+    seek(start);
+  }
+
+  function insertLines(intervals, { recordingBeats = null } = {}) {
+    const range = getRange();
+    if (!range?.placed) throw new Error("Set In and Out before placing lyrics.");
+    const epsilon = 1e-7;
+    const frame = 1 / clipFPS;
+    const existing = lyricPhrases();
+    const beats = recordingBeats?.filter((beat) => Number.isFinite(beat) && beat >= range.start && beat <= range.end) ?? [];
+    const overlaps = (start, end) => existing.some((phrase) => phrase[0].start < end - epsilon &&
+      phrase.some((word) => word.end > start + epsilon));
+    const nearbyBeat = (time, lower, upper, available = () => true) => {
+      let closest = time;
+      let distance = recordingBeatTolerance + epsilon;
+      for (const beat of beats) {
+        const gap = Math.abs(beat - time);
+        if (beat >= lower && beat <= upper && gap < distance && available(beat)) {
+          closest = beat;
+          distance = gap;
+        }
+      }
+      return closest;
+    };
+    let previousEnd = range.start;
+    const placed = intervals.map(({ text, start, end }) => {
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < previousEnd - epsilon || end > range.end + epsilon) {
+        throw new Error("Place each lyric inside In and Out in time order.");
+      }
+      start = Math.max(previousEnd, start);
+      end = Math.min(range.end, end);
+      const tokens = text.trim().split(/\s+/u).filter(Boolean);
+      const minimum = tokens.length * frame;
+      if (!tokens.length || end - start + epsilon < minimum) {
+        throw new Error("Give each word at least one frame of time.");
+      }
+      if (overlaps(start, end)) {
+        throw new Error("The placement overlaps existing lyrics. Choose an empty part of the timeline.");
+      }
+      previousEnd = end;
+      return { tokens, start, end, minimum };
+    });
+
+    if (recordingBeats !== null) {
+      for (const [line, word] of placed.entries()) {
+        const previous = placed[line - 1];
+        const next = placed[line + 1];
+        if (word.start !== previous?.end) {
+          word.start = nearbyBeat(word.start, previous?.end ?? range.start, word.end - word.minimum + epsilon,
+            (beat) => !overlaps(beat, word.end));
+        }
+        const earliestEnd = word.start + word.minimum - epsilon;
+        if (next && next.start - word.end <= recordingStitchTolerance + epsilon && !overlaps(word.end, next.start)) {
+          // Anchor the shared edge to the next word's press and move both sides to one beat.
+          const boundary = nearbyBeat(next.start, earliestEnd, next.end - next.minimum + epsilon);
+          word.end = boundary;
+          next.start = boundary;
+        } else {
+          word.end = nearbyBeat(word.end, earliestEnd, next?.start ?? range.end,
+            (beat) => !overlaps(word.start, beat));
+        }
+      }
+    }
+
+    const words = placed.flatMap(({ tokens, start, end }, line) => {
+      const span = end - start;
+      return tokens.map((text, index) => ({
+        text, line, start: start + span * index / tokens.length,
+        end: index + 1 === tokens.length ? end : start + span * (index + 1) / tokens.length,
+      }));
+    });
+    if (words.length) insertTimedWords(words, "Place lyrics", false);
+  }
+
+  function insertTimedWords(words, label, scrollSelection) {
+    const before = captureEdit();
+    const existing = timedRows(false);
+    const ordered = words.slice().sort((first, second) => first.start - second.start);
+    let next = 0;
+    let nextLine = before.rows.reduce((last, { line }) => Math.max(last, line === "" ? -1 : Number(line)), -1) + 1;
+    const lines = new Map();
+    const added = ordered.map((word, index) => {
+      if (!lines.has(word.line)) lines.set(word.line, nextLine++);
+      const row = appendWord({ ...word, line: lines.get(word.line) }, before.rows.length + index, true);
+      while (existing[next] && existing[next].word.start < word.start) next += 1;
+      existing[next]?.row.before(row);
+      return row;
+    });
+    onChange();
+    selectWord(added[0].dataset.timingId, scrollSelection);
+    recordEdit(label, before);
+  }
+
   function readWordStyles(ids) {
     const selected = new Set(ids);
     return new Map(Array.from(body.rows)
@@ -310,17 +451,17 @@ export function createLyricReview({
     onEdit({ label, undo: () => setWordStyles(before), redo: () => setWordStyles(after) });
   }
 
-  function setWordTiming(row, timing) {
+  function setWordTiming(row, timing, preserveReview) {
     const [, start, end] = wordInputs(row);
     start.valueAsNumber = timing.start;
     end.valueAsNumber = timing.end;
-    row.dataset.review = "false";
+    if (!preserveReview) row.dataset.review = "false";
     updateMarker(row);
   }
 
-  function commitTiming(changes) {
-    if (!Array.isArray(changes) || changes.length < 1 || changes.length > 2) {
-      throw new Error("Edit one word or a shared boundary between two words.");
+  function commitTiming(changes, { record = true, preserveReview = false } = {}) {
+    if (!Array.isArray(changes) || !changes.length) {
+      throw new Error("Select at least one timed word to edit.");
     }
     const available = new Map(timedRows(false).map(({ row }) => [row.dataset.timingId, row]));
     const checked = changes.map((change) => {
@@ -335,10 +476,10 @@ export function createLyricReview({
       return current.start !== timing.start || current.end !== timing.end;
     });
     if (!edited.length) return;
-    const before = captureEdit();
-    for (const { row, timing } of edited) setWordTiming(row, timing);
+    const before = record ? captureEdit() : null;
+    for (const { row, timing } of edited) setWordTiming(row, timing, preserveReview);
     onChange();
-    recordEdit("Adjust lyric timing", before);
+    if (record) recordEdit("Adjust lyric timing", before);
   }
 
   function hasUntimedWords() {
@@ -377,10 +518,23 @@ export function createLyricReview({
 
   function lineEditPlan() {
     if (!selectedRow || !canEditLines()) return null;
-    return planLyricWordGrouping(lineWords(), duration, getSettings(), selectedRow.dataset.timingId);
+    const primary = selectedRow.dataset.timingId;
+    const selected = getSelectedWords();
+    const ids = selected.includes(primary) ? selected : [primary];
+    const words = lineWords();
+    const settings = getSettings();
+    return {
+      ...planLyricSelectionGrouping(words, duration, settings, ids),
+      join: planLyricJoin(words, duration, settings, ids),
+    };
   }
 
   function refreshLineControls() {
+    const selected = new Set(getSelectedWords());
+    for (const row of body.rows) {
+      if (row === selectedRow || selected.has(row.dataset.timingId)) row.dataset.selected = "true";
+      else delete row.dataset.selected;
+    }
     paintLineNumbers();
     const plan = lineEditPlan();
     for (const { action, button } of lineActions) button.disabled = !plan?.[action]?.length;
@@ -388,19 +542,46 @@ export function createLyricReview({
 
   function applyLineChanges(changes, label) {
     if (!changes?.length) return;
-    const before = captureEdit();
-    const lines = new Map(changes.map(({ id, line }) => [id, String(line)]));
-    for (const row of body.rows) {
-      const line = lines.get(row.dataset.timingId);
-      if (line !== undefined) row.dataset.line = line;
+    const after = new Map(changes.map(({ id, line }) => [id, String(line)]));
+    const before = new Map(Array.from(body.rows).filter((row) => after.has(row.dataset.timingId))
+      .map((row) => [row.dataset.timingId, row.dataset.line]));
+    function restore(lines) {
+      const rows = Array.from(body.rows).filter((row) => lines.has(row.dataset.timingId));
+      if (rows.length !== lines.size) return false;
+      for (const row of rows) row.dataset.line = lines.get(row.dataset.timingId);
+      onChange();
+      return true;
     }
-    onChange();
-    recordEdit(label, before);
+    if (restore(after)) onEdit({ label, undo: () => restore(before), redo: () => restore(after) });
   }
 
-  function editSelectedLine({ action, button, label }) {
+  function editSelectedLine({ action, button, label }, moveFocus = true) {
+    const multiple = getSelectedWords().length > 1;
     applyLineChanges(lineEditPlan()?.[action], label);
-    if (button.disabled) selectedRow?.querySelector(".word-line").focus({ preventScroll: true });
+    if (moveFocus && button.disabled && !multiple) selectedRow?.querySelector(".word-line").focus({ preventScroll: true });
+  }
+
+  function toggleVisualRowBreak(row) {
+    if (!row || row.querySelector(".word-row-break").disabled || !canEditLines()) return false;
+    const before = captureEdit();
+    if (row.dataset.breakBefore === "true") delete row.dataset.breakBefore;
+    else row.dataset.breakBefore = "true";
+    onChange();
+    recordEdit("Change visual lyric row", before);
+    return true;
+  }
+
+  function handleLineShortcut(event) {
+    if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey
+      || event.shiftKey || event.target.isContentEditable || event.target.closest?.("input, textarea, select")) return;
+    if (event.key.toLowerCase() === "l") {
+      if (toggleVisualRowBreak(selectedRow)) event.preventDefault();
+      return;
+    }
+    const action = lineActions.find(({ key }) => key === event.key);
+    if (!action || action.button.disabled) return;
+    event.preventDefault();
+    editSelectedLine(action, false);
   }
 
   function planLineNumber(row, number) {
@@ -458,18 +639,14 @@ export function createLyricReview({
     markLineDrop(null);
   }
 
-  function selectWord(id, scroll = true) {
-    if (selectedRow?.dataset.timingId === id) return;
-    const row = id == null ? null : Array.from(body.rows).find((item) => item.dataset.timingId === id) ?? null;
-    if (selectedRow === row) return;
-    if (selectedRow) delete selectedRow.dataset.selected;
+  function selectWord(id, scroll = true, { extend = false, replace = false } = {}) {
+    const row = selectedRow?.dataset.timingId === id ? selectedRow
+      : Array.from(body.rows).find((item) => item.dataset.timingId === id) ?? null;
+    if (row && scroll) row.scrollIntoView({ block: "center", inline: "nearest" });
+    if (selectedRow === row && !extend && !replace) return;
     selectedRow = row;
-    if (row) {
-      row.dataset.selected = "true";
-      if (scroll) row.scrollIntoView({ block: "nearest" });
-    }
+    onSelection(row?.dataset.timingId ?? null, extend);
     refreshLineControls();
-    onSelection(row?.dataset.timingId ?? null);
   }
 
   function showWordNotice(text, error = false) {
@@ -555,8 +732,11 @@ export function createLyricReview({
   body.addEventListener("keydown", (event) => {
     if (event.key !== "Delete" || event.defaultPrevented || event.repeat || event.isComposing
       || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const row = event.target.closest(".word-delete")?.closest("tr");
-    if (row && deleteWord(row.dataset.timingId)) event.preventDefault();
+    if (event.target.isContentEditable || event.target.closest("input, textarea, select")) return;
+    const id = event.target.closest("tr")?.dataset.timingId;
+    if (id === undefined) return;
+    const selected = getSelectedWords();
+    if (deleteWords(selected.includes(id) ? selected : [id], { focus: "row" })) event.preventDefault();
   });
   entry.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.isComposing) return;
@@ -564,6 +744,7 @@ export function createLyricReview({
     insertAtPlayhead();
   });
 
-  return { reset, read, readTimedWords, readDraft, commitTiming, deleteWord, hasUntimedWords,
-    selectWord, refreshLineControls, readWordStyles, setWordStyles, recordWordStyles };
+  return { reset, read, readTimedWords, readDraft, commitTiming, deleteWords, hasUntimedWords,
+    selectWord, refreshLineControls, readWordStyles, setWordStyles, recordWordStyles, copySelection, insertGroup,
+    insertLines, handleLineShortcut, snapshot: captureEdit, restoreSnapshot: restoreEdit };
 }

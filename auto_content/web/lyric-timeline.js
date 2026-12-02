@@ -1,4 +1,6 @@
-import { clipDragType, clipFPS, clipFrame, clipWithSource, deleteClip, editClipPlan, splitClipPlan } from "./clip-edits.js";
+import { clipDragType, clipFPS, clipFrame, clipWithSource, deleteClips, editClipPlan, findGapOffset, splitClipPlan } from "./clip-edits.js";
+
+export const savedLyricsDragType = "application/x-auto-content-lyric-group";
 
 const svgNamespace = "http://www.w3.org/2000/svg";
 const minimumWordLength = 1 / clipFPS;
@@ -8,7 +10,7 @@ const closestViewSeconds = 1.2;
 const maximumZoomLevel = 10 * zoomStepsPerDoubling;
 // Browser media clocks can truncate fractional frame boundaries to microseconds.
 const shotCueOffset = 2e-6;
-const clipShortcuts = new Map([["v", "reorder"], ["n", "roll"], ["y", "slip"], ["u", "slide"]]);
+const clipShortcuts = new Map([["1", "move"], ["2", "roll"], ["3", "slip"], ["4", "slide"]]);
 const isShot = (cut) => cut?.file != null;
 
 function clamp(value, minimum, maximum) {
@@ -41,25 +43,51 @@ function waveformPath(peaks) {
   return "M0,50 L" + upper.join(" ") + " 1000,50 " + lower.reverse().join(" ") + " Z";
 }
 
-function changedTimings({ word, neighbor, type, previousEnd, nextStart }, delta) {
+function changedTimings({ word, neighbor, type, previousEnd, nextStart, wordGroup, obstacles, bounds }, delta,
+  adjacentOnly = false, snap = null) {
+  let beat = null;
+  if (type === "move") {
+    const { offset, lower, upper } = findGapOffset(wordGroup, obstacles, bounds, delta, adjacentOnly);
+    let movement = offset;
+    if (offset && snap) {
+      const first = wordGroup[0].start;
+      const last = wordGroup.reduce((end, cue) => Math.max(end, cue.end), wordGroup[0].end);
+      let nearest = Infinity;
+      for (const edge of [first, last]) {
+        const candidate = snap(edge + delta, edge + lower, edge + upper);
+        const distance = candidate === null ? Infinity : Math.abs(candidate - (edge + delta));
+        if (distance >= nearest) continue;
+        nearest = distance;
+        movement = candidate - edge;
+        beat = candidate;
+      }
+    }
+    const edits = movement ? wordGroup.map(({ id, start, end }) => ({
+      id, start: start + movement, end: end + movement,
+    })) : [];
+    return { edits, beat };
+  }
+  const boundary = (time, lower, upper) => {
+    beat = snap?.(time, lower, upper) ?? null;
+    return beat ?? clamp(time, lower, upper);
+  };
   const minimum = Math.min(minimumWordLength, word.end - word.start);
   let start = word.start;
   let end = word.end;
   if (type === "divider") {
     const minimumNext = Math.min(minimumWordLength, neighbor.end - neighbor.start);
-    const edge = clamp(word.end + delta, word.start + minimum, neighbor.end - minimumNext);
-    return [{ id: word.id, start, end: edge }, { id: neighbor.id, start: edge, end: neighbor.end }];
+    const lower = word.start + minimum;
+    const upper = neighbor.end - minimumNext;
+    if (lower > upper) return { edits: [], beat };
+    const edge = boundary((word.end + neighbor.start) / 2 + delta, lower, upper);
+    return { edits: [{ id: word.id, start, end: edge }, { id: neighbor.id, start: edge, end: neighbor.end }], beat };
   }
   if (type === "start") {
-    start = clamp(word.start + delta, previousEnd, word.end - minimum);
-  } else if (type === "end") {
-    end = clamp(word.end + delta, word.start + minimum, nextStart);
+    start = boundary(word.start + delta, previousEnd, word.end - minimum);
   } else {
-    const offset = clamp(delta, previousEnd - word.start, nextStart - word.end);
-    start += offset;
-    end += offset;
+    end = boundary(word.end + delta, word.start + minimum, nextStart);
   }
-  return [{ id: word.id, start, end }];
+  return { edits: [{ id: word.id, start, end }], beat };
 }
 
 function control(className, action, word, label, neighbor = null) {
@@ -77,10 +105,9 @@ function control(className, action, word, label, neighbor = null) {
 }
 
 export function createLyricTimeline({
-  viewport, track, zoom, zoomLabel, media, seek, onTimingChange, snap,
-  getTime = () => media?.readyState ? media.currentTime : null,
-  isPlaying = () => media && !media.paused && !media.ended,
-  toggleReviewLoop,
+  viewport, track, zoom, zoomLabel, seek, onTimingChange, snap,
+  getTime = () => null,
+  isPlaying = () => false,
   onRangeChange = () => {},
   onWordSelect = () => {},
   onStyleSelection = () => {},
@@ -90,7 +117,10 @@ export function createLyricTimeline({
   onCutsPreview = () => {},
   onCutsChange = () => {},
   onCutSelect = () => {},
+  onClipStyleAction = () => {},
   onClipDrop = () => {},
+  onSavedLyricsDrop = () => {},
+  onLyricDraw = () => {},
   minimumRange = 1,
   maximumRange = 120,
   onError = () => {},
@@ -108,6 +138,9 @@ export function createLyricTimeline({
   const beatLayer = document.createElement("div");
   beatLayer.className = "lyric-timeline-beats";
   beatLayer.setAttribute("aria-hidden", "true");
+  const recording = document.createElement("div");
+  recording.className = "lyric-timeline-recording";
+  recording.setAttribute("aria-hidden", "true");
   const selection = document.createElement("div");
   selection.className = "lyric-timeline-range";
   selection.setAttribute("role", "group");
@@ -121,7 +154,7 @@ export function createLyricTimeline({
   selection.append(rangeBody, rangeIn, rangeOut);
   const clipLane = document.createElement("div");
   clipLane.className = "lyric-timeline-clips";
-  clipLane.dataset.tool = "reorder";
+  clipLane.dataset.tool = "move";
   clipLane.setAttribute("role", "group");
   clipLane.setAttribute("aria-label", "Video clips");
   const clipLaneEmpty = document.createElement("span");
@@ -147,7 +180,11 @@ export function createLyricTimeline({
   playhead.className = "lyric-timeline-playhead";
   playhead.setAttribute("aria-hidden", "true");
   playhead.hidden = true;
-  track.append(ruler, clipLane, wave, beatLayer, selection, reviewRange, lane, playhead, snapGuide);
+  const marquee = document.createElement("div");
+  marquee.className = "lyric-timeline-marquee";
+  marquee.setAttribute("aria-hidden", "true");
+  marquee.hidden = true;
+  track.append(ruler, clipLane, wave, beatLayer, selection, reviewRange, recording, lane, playhead, snapGuide, marquee);
   const styleMenu = document.createElement("div");
   styleMenu.className = "timeline-context-menu";
   styleMenu.setAttribute("role", "menu");
@@ -176,18 +213,31 @@ export function createLyricTimeline({
   clipMenu.setAttribute("role", "menu");
   clipMenu.setAttribute("aria-label", "Timeline clip");
   clipMenu.hidden = true;
-  const clipMenuDelete = document.createElement("button");
-  clipMenuDelete.type = "button";
-  clipMenuDelete.tabIndex = -1;
-  clipMenuDelete.setAttribute("role", "menuitem");
-  clipMenuDelete.textContent = "Delete clip";
-  clipMenuDelete.addEventListener("click", () => {
-    if (clipMenu.hidden || busy) return;
-    const index = Number(clipMenuTrigger.dataset.cutIndex);
-    closeClipMenu(true);
-    deleteShot(index);
+  const clipItems = [
+    ["separate", "Separate style"],
+    ["reset", "Return to project style"],
+    ["delete", "Delete clip"],
+  ].map(([action, text]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.tabIndex = -1;
+    button.setAttribute("role", "menuitem");
+    button.textContent = text;
+    button.addEventListener("click", () => {
+      if (clipMenu.hidden || busy || button.disabled) return;
+      const target = clipMenuTrigger;
+      const index = Number(target.dataset.cutIndex);
+      if (action === "delete") {
+        closeClipMenu();
+        if (!deleteShot(index)) target.focus({ preventScroll: true });
+      } else {
+        closeClipMenu(true);
+        onClipStyleAction(action, index);
+      }
+    });
+    clipMenu.append(button);
+    return button;
   });
-  clipMenu.append(clipMenuDelete);
   document.body.append(styleMenu, clipMenu);
 
   let duration = 0;
@@ -197,6 +247,7 @@ export function createLyricTimeline({
   let clipOffset = 0;
   let clipFootage = new Map();
   let selectedCut = null;
+  let selectedCuts = [];
   let clipMenuTrigger = null;
   let range = null;
   let rangeRevision = 0;
@@ -205,7 +256,7 @@ export function createLyricTimeline({
   let selectedWordIds = [];
   let wordAnchor = null;
   let notifyingWordSelection = false;
-  let movingWordFocus = false;
+  let movingSelectionFocus = false;
   let styleMenuWord = null;
   let wordIndex = new Map();
   let blocks = new Map();
@@ -214,8 +265,8 @@ export function createLyricTimeline({
   let rulerWindow = "";
   let busy = false;
   let drag = null;
+  let lyricDrawMode = false;
   let handledPointerClick = false;
-  let playbackFrame = 0;
   let wheelDelta = 0;
   let lastWheelEvent = 0;
   let followAfter = 0;
@@ -233,6 +284,20 @@ export function createLyricTimeline({
       marks.append(mark);
     }
     beatLayer.replaceChildren(marks);
+  }
+
+  function setLyricRecordingMarkers(stamps = []) {
+    const marks = document.createDocumentFragment();
+    if (duration) {
+      for (const seconds of stamps) {
+        if (!Number.isFinite(seconds) || seconds < 0 || seconds > duration) continue;
+        const marker = document.createElement("span");
+        marker.className = "lyric-timeline-recording-stamp";
+        position(marker, seconds);
+        marks.append(marker);
+      }
+    }
+    recording.replaceChildren(marks);
   }
 
   function paintRange(value = range, snappedBeat = null) {
@@ -282,9 +347,9 @@ export function createLyricTimeline({
     return snap && (typeof snap.checked === "boolean" ? snap.checked : snap.getAttribute("aria-pressed") === "true");
   }
 
-  function nearestBeat(seconds, lower, upper) {
+  function nearestBeat(seconds, lower, upper, radius = 10, secondsLimit = .25) {
     let best = null;
-    let distance = Math.min(.25, 10 * duration / Math.max(1, track.clientWidth));
+    let distance = Math.min(secondsLimit, radius * duration / Math.max(1, track.clientWidth));
     for (const beat of beats) {
       if (beat > upper || beat > seconds + distance) break;
       const gap = Math.abs(beat - seconds);
@@ -294,6 +359,10 @@ export function createLyricTimeline({
       }
     }
     return best;
+  }
+
+  function snapLyricEdge(time, lower, upper) {
+    return nearestBeat(time, lower, upper, 4, .06);
   }
 
   function snapClipEdge(frame, lower, upper) {
@@ -311,7 +380,16 @@ export function createLyricTimeline({
     return handle;
   }
 
-  function paintCuts(plan = cuts, selectionIndex = selectedCut) {
+  function clipEdgeAction(index, side, plan = cuts) {
+    const previous = side === "start";
+    const shared = isShot(plan[index + (previous ? -1 : 1)]);
+    const roll = clipLane.dataset.tool !== "move" && shared;
+    return { clip: true, type: roll ? "roll" : "trim", side,
+      index: roll && previous ? index - 1 : index, selected: index };
+  }
+
+  function paintCuts(plan = cuts, indices = selectedCuts) {
+    const selected = new Set(indices);
     if (cutButtons.length !== plan.length || plan.some((cut, index) => cutButtons[index].gap !== !isShot(cut))) {
       const buttons = document.createDocumentFragment();
       cutButtons = plan.map((cut, index) => {
@@ -324,7 +402,7 @@ export function createLyricTimeline({
           body.setAttribute("aria-expanded", "false");
         }
         buttons.append(body);
-        const startEdge = !gap && !isShot(plan[index - 1]) ? makeClipEdge(index, "start") : null;
+        const startEdge = gap ? null : makeClipEdge(index, "start");
         const endEdge = gap ? null : makeClipEdge(index, "end");
         if (startEdge) buttons.append(startEdge);
         if (endEdge) buttons.append(endEdge);
@@ -338,26 +416,30 @@ export function createLyricTimeline({
       const start = clipOffset + cut.start;
       const end = clipOffset + cut.end;
       position(body, start);
-      body.style.width = (clamp(end, start, duration) - start) / duration * 100 + "%";
+      const width = (clamp(end, start, duration) - start) / duration * 100;
+      body.style.width = width + "%";
       if (body.textContent !== name) body.textContent = name;
       const label = `${name}, ${clock(start, 3)} to ${clock(end, 3)}`;
       if (gap) {
         body.title = label;
       } else {
-        body.dataset.selected = String(index === selectionIndex);
+        const separated = cut.footageLook !== undefined;
+        if (separated) body.dataset.styleOverride = "true";
+        else delete body.dataset.styleOverride;
+        body.dataset.selected = String(selected.has(index));
         body.setAttribute("aria-pressed", body.dataset.selected);
-        body.setAttribute("aria-label", label);
-        body.title = `${label} · Source in ${clock(cut.source_start, 3)}`;
+        body.setAttribute("aria-label", separated ? label + ", separate style" : label);
+        body.title = `${label} · Source in ${clock(cut.source_start, 3)}` + (separated ? " · Separate style" : "");
       }
-      if (startEdge) {
-        position(startEdge, start);
-        startEdge.title = `Trim start of ${name} at ${clock(start, 3)}`;
-        startEdge.setAttribute("aria-label", startEdge.title);
-      }
-      if (endEdge) {
-        position(endEdge, end);
-        endEdge.title = `${isShot(plan[index + 1]) ? "Roll cut after " : "Trim end of "}${name} at ${clock(end, 3)}`;
-        endEdge.setAttribute("aria-label", endEdge.title);
+      for (const [handle, side, time] of [[startEdge, "start", start], [endEdge, "end", end]]) {
+        if (!handle) continue;
+        const action = clipEdgeAction(index, side, plan);
+        handle.hidden = side === "start" && action.type === "roll";
+        position(handle, time);
+        handle.style.maxWidth = width / 3 + "%";
+        const label = action.type === "roll" ? "Roll cut after" : "Trim " + side + " of";
+        handle.title = `${label} ${name} at ${clock(time, 3)}`;
+        handle.setAttribute("aria-label", handle.title);
       }
     }
   }
@@ -375,9 +457,9 @@ export function createLyricTimeline({
     cuts = isValid ? next.map((cut) => ({ ...cut })) : [];
     clipOffset = start;
     clipFootage = new Map(footage.map((clip) => [clip.id, clip]));
-    if (!isShot(cuts[selectedCut])) selectedCut = null;
+    selectedCuts = selectedCuts.filter((index) => isShot(cuts[index]));
+    if (!selectedCuts.includes(selectedCut)) selectedCut = selectedCuts.at(-1) ?? null;
     clipLaneEmpty.hidden = Boolean(cuts.length);
-    if (clipTools) clipTools.hidden = !cuts.some(isShot);
     paintCuts();
     paintReplaceOptions();
     updateControls();
@@ -385,40 +467,49 @@ export function createLyricTimeline({
       const entry = cutButtons[Number(focus.dataset.cutIndex)];
       const replacement = focus.dataset.clipEdge === "start" ? entry?.startEdge
         : focus.dataset.clipEdge === "end" ? entry?.endEdge : entry?.gap ? null : entry?.body;
-      (replacement || viewport).focus({ preventScroll: true });
+      focusTimelineItem(replacement ?? viewport);
     }
   }
 
-  function setSelectedCut(index) {
+  function setSelectedCut(index, indices = [index]) {
     selectedCut = Number.isInteger(index) && isShot(cuts[index]) ? index : null;
+    selectedCuts = selectedCut === null ? []
+      : [...new Set([...indices, selectedCut])].filter((item) => isShot(cuts[item])).sort((a, b) => a - b);
+    if (selectedCut !== null) {
+      wordAnchor = null;
+      if (selectedWord !== null || selectedWordIds.length) updateWordSelection([], null, true);
+    }
     if (!drag?.edit?.plan) paintCuts();
     paintReplaceOptions();
     updateClipActions();
   }
 
-  function selectCut(index) {
-    if (selectedCut === index) return;
-    setSelectedCut(index);
-    onCutSelect(index);
+  function selectCut(index, indices, activate = false) {
+    const previous = selectedCut;
+    setSelectedCut(index, indices);
+    if (previous !== selectedCut || (activate && selectedCut !== null)) onCutSelect(selectedCut);
   }
 
   function setClipTool(tool) {
-    if (!cuts.length || drag || busy) return;
     clipLane.dataset.tool = tool;
+    lane.dataset.tool = tool;
     for (const button of toolButtons) button.setAttribute("aria-pressed", String(button.dataset.clipTool === tool));
+    paintCuts();
+    paintWords();
   }
 
   function handleClipShortcut(event) {
-    if (!cuts.length || drag || busy || event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
-      event.target.isContentEditable || event.target.closest("input, textarea, select")) return false;
-    const key = event.key.toLowerCase();
-    if (key === "s" && !event.shiftKey) {
+    if (drag || busy || event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
+      event.shiftKey || event.target.isContentEditable || event.target.closest("input, textarea, select")) return false;
+    const hasShots = cuts.some(isShot);
+    if (event.key === "5") {
+      if (!hasShots) return false;
       event.preventDefault();
       if (!event.repeat) splitAtPlayhead();
       return true;
     }
-    const tool = clipShortcuts.get(key);
-    if (!tool) return false;
+    const tool = clipShortcuts.get(event.key);
+    if (!tool || (!hasShots && (!words.length || (tool !== "move" && tool !== "roll")))) return false;
     event.preventDefault();
     setClipTool(tool);
     return true;
@@ -429,8 +520,7 @@ export function createLyricTimeline({
     const cut = cuts[selected];
     if (!isShot(cut)) return null;
     const side = button.dataset.clipEdge;
-    if (side) return { clip: true, type: side === "end" && isShot(cuts[selected + 1]) ? "roll" : "trim",
-      side, index: selected, selected };
+    if (side) return clipEdgeAction(selected, side);
     const type = clipLane.dataset.tool;
     let index = selected;
     if (type === "roll" && selected > 0 && (
@@ -438,7 +528,8 @@ export function createLyricTimeline({
     )) index -= 1;
     if (type === "roll" && !isShot(cuts[index])) return { clip: true, type: "trim", side: "start", index: selected, selected };
     if (type === "roll" && !isShot(cuts[index + 1])) return { clip: true, type: "trim", side: "end", index: selected, selected };
-    return { clip: true, type, index, selected };
+    const indices = type === "move" && selectedCuts.includes(selected) ? selectedCuts.slice() : [selected];
+    return { clip: true, type, index, selected, indices };
   }
 
   function clipTime(action, plan, index, anchor = null) {
@@ -452,18 +543,23 @@ export function createLyricTimeline({
 
   function commitCuts(action, edit) {
     if (!edit.plan) return false;
-    const selectEditedShot = action.type === "reorder" || action.type === "split" || action.type === "trim";
+    const selectEditedShot = action.type === "move" || action.type === "split" || action.type === "trim";
     const selectionIndex = selectEditedShot ? edit.index : action.selected;
     const original = cuts;
+    const details = { action: action.type, previousSelection: selectedCut };
+    if (selectedCuts.length > 1 || edit.indices?.length > 1) {
+      details.previousSelections = selectedCuts.slice();
+      details.selections = edit.indices ?? (selectionIndex === null ? [] : [selectionIndex]);
+    }
     try {
-      if (onCutsChange(edit.plan, selectionIndex, { action: action.type, previousSelection: selectedCut }) === false) return false;
+      if (onCutsChange(edit.plan, selectionIndex, details) === false) return false;
       // A caller may have pushed its canonical table back through setCuts during the callback.
       if (cuts === original) {
         if (cutButtons.length === edit.plan.length) cuts = edit.plan;
         else setCuts(edit.plan, { start: clipOffset, footage: Array.from(clipFootage.values()) });
       }
-      setSelectedCut(selectionIndex);
-      if (selectEditedShot) cutButtons[selectionIndex]?.body.focus({ preventScroll: true });
+      setSelectedCut(selectionIndex, edit.indices);
+      if (selectEditedShot && cutButtons[selectionIndex]) focusTimelineItem(cutButtons[selectionIndex].body);
       return true;
     } catch (error) {
       onError(error);
@@ -473,7 +569,8 @@ export function createLyricTimeline({
 
   function deleteShot(index = selectedCut) {
     if (busy || drag || !isShot(cuts[index])) return false;
-    const removed = commitCuts({ type: "delete", selected: null }, deleteClip(cuts, index));
+    const targets = selectedCuts.includes(index) ? selectedCuts : [index];
+    const removed = commitCuts({ type: "delete", selected: null }, deleteClips(cuts, targets));
     if (removed) viewport.focus({ preventScroll: true });
     return removed;
   }
@@ -616,24 +713,38 @@ export function createLyricTimeline({
     for (const { left, right, button } of dividers) {
       const end = (changed.get(left.id) || left).end;
       const start = (changed.get(right.id) || right).start;
-      button.hidden = Math.abs(start - end) > sharedEdgeTolerance;
+      const tolerance = lane.dataset.tool === "roll" ? minimumWordLength : sharedEdgeTolerance;
+      button.hidden = Math.abs(start - end) > tolerance;
       position(button, (end + start) / 2);
     }
   }
 
   function updateClipActions() {
     if (splitButton) splitButton.disabled = busy || !cuts.some(isShot);
-    if (deleteButton) deleteButton.disabled = busy || !isShot(cuts[selectedCut]);
+    if (deleteButton) {
+      const multiple = selectedCuts.length > 1;
+      deleteButton.disabled = busy || !isShot(cuts[selectedCut]);
+      deleteButton.setAttribute("aria-label", multiple ? "Delete selected clips" : "Delete selected clip");
+      deleteButton.title = multiple ? "Delete the selected clips and leave gaps (Delete)" : "Delete the selected clip and leave a gap (Delete)";
+    }
     if (replaceShot) replaceShot.disabled = busy || replaceShot.options.length < 2;
   }
 
   function updateControls() {
     zoom.disabled = busy || !duration;
     for (const button of [rangeBody, rangeIn, rangeOut]) button.disabled = busy || !range || range.locked;
-    if (snap) snap.disabled = busy || !beats.length || (!cuts.length && (!range || range.locked));
+    if (snap) snap.disabled = busy || !beats.length || (!words.length && !cuts.length && (!range || range.locked));
     for (const button of lane.querySelectorAll("button")) button.disabled = busy;
     for (const button of clipLane.querySelectorAll("button")) button.disabled = busy;
-    for (const button of toolButtons) button.disabled = busy;
+    const hasShots = cuts.some(isShot);
+    if (clipTools) clipTools.hidden = !hasShots && !words.length;
+    for (const button of toolButtons) {
+      const videoOnly = button.dataset.clipTool === "slip" || button.dataset.clipTool === "slide";
+      button.hidden = !hasShots && videoOnly;
+      button.disabled = busy || button.hidden;
+    }
+    for (const control of [splitButton, deleteButton, replaceShot]) if (control) control.hidden = !hasShots;
+    if (!hasShots && ["slip", "slide"].includes(clipLane.dataset.tool)) setClipTool("move");
     updateClipActions();
   }
 
@@ -642,6 +753,7 @@ export function createLyricTimeline({
   }
 
   function updateWordSelection(ids, primary, notifyPrimary = false) {
+    if (primary != null && selectedCut !== null) selectCut(null);
     const previous = selectedWordIds;
     const active = new Set(ids);
     selectedWordIds = ids.slice().sort((first, second) => wordIndex.get(first) - wordIndex.get(second));
@@ -661,26 +773,29 @@ export function createLyricTimeline({
         notifyingWordSelection = false;
       }
     }
-    if (previous.length !== selectedWordIds.length || previous.some((id, index) => id !== selectedWordIds[index])) {
+    if (notifyPrimary || previous.length !== selectedWordIds.length ||
+        previous.some((id, index) => id !== selectedWordIds[index])) {
       onStyleSelection(getStyleSelection());
     }
   }
 
-  function setSelectedWord(id) {
+  function setSelectedWord(id, extend = false) {
     // The lyric table echoes the primary selection when the timeline selects a word.
     if (notifyingWordSelection && id === selectedWord) return;
-    const hasWord = wordIndex.has(id);
-    wordAnchor = hasWord ? id : null;
-    updateWordSelection(hasWord ? [id] : [], id);
+    if (wordIndex.has(id)) selectTimelineWord(id, { shiftKey: extend }, false);
+    else {
+      wordAnchor = null;
+      updateWordSelection([], id);
+    }
   }
 
-  function selectTimelineWord(id, event = {}) {
+  function selectTimelineWord(id, event = {}, notifyPrimary = true) {
     const index = wordIndex.get(id);
     if (index === undefined) return;
     if (event.shiftKey && wordIndex.has(wordAnchor)) {
       const anchor = wordIndex.get(wordAnchor);
       const selection = words.slice(Math.min(index, anchor), Math.max(index, anchor) + 1).map((word) => word.id);
-      updateWordSelection(selection, id, true);
+      updateWordSelection(selection, id, notifyPrimary);
       return;
     }
     wordAnchor = id;
@@ -689,21 +804,21 @@ export function createLyricTimeline({
       if (ids.includes(id)) {
         const remaining = ids.filter((other) => other !== id);
         const primary = selectedWord === id ? remaining.at(-1) ?? null : selectedWord;
-        updateWordSelection(remaining, primary, true);
+        updateWordSelection(remaining, primary, notifyPrimary);
       } else {
-        updateWordSelection([...ids, id], id, true);
+        updateWordSelection([...ids, id], id, notifyPrimary);
       }
       return;
     }
-    updateWordSelection([id], id, true);
+    updateWordSelection([id], id, notifyPrimary);
   }
 
-  function focusTimelineWord(button) {
-    movingWordFocus = true;
+  function focusTimelineItem(button) {
+    movingSelectionFocus = true;
     try {
       button.focus({ preventScroll: true });
     } finally {
-      movingWordFocus = false;
+      movingSelectionFocus = false;
     }
   }
 
@@ -725,7 +840,7 @@ export function createLyricTimeline({
     clipMenu.hidden = true;
     clipMenuTrigger = null;
     trigger.setAttribute("aria-expanded", "false");
-    if (restoreFocus) trigger.focus({ preventScroll: true });
+    if (restoreFocus) focusTimelineItem(trigger);
   }
 
   function openClipMenu(button, point) {
@@ -734,10 +849,12 @@ export function createLyricTimeline({
     if (!isShot(cuts[index])) return false;
     closeStyleMenu();
     closeClipMenu();
-    selectCut(index);
+    selectCut(index, selectedCuts.includes(index) ? selectedCuts : [index]);
     clipMenuTrigger = cutButtons[index].body;
+    clipItems[1].disabled = cuts[index].footageLook === undefined;
+    clipItems[2].textContent = selectedCuts.length > 1 ? "Delete " + selectedCuts.length + " clips" : "Delete clip";
     showContextMenu(clipMenu, clipMenuTrigger, point);
-    clipMenuDelete.focus();
+    clipItems[0].focus();
     return true;
   }
 
@@ -747,7 +864,7 @@ export function createLyricTimeline({
     trigger?.setAttribute("aria-expanded", "false");
     styleMenu.hidden = true;
     styleMenuWord = null;
-    if (restoreFocus) focusTimelineWord(trigger ?? viewport);
+    if (restoreFocus) focusTimelineItem(trigger ?? viewport);
   }
 
   function openStyleMenu(id, point) {
@@ -813,7 +930,7 @@ export function createLyricTimeline({
       blocks.set(word.id, block);
       items.append(block);
       const next = words[index + 1];
-      if (next && Math.abs(next.start - word.end) <= sharedEdgeTolerance) {
+      if (next && Math.abs(next.start - word.end) <= minimumWordLength) {
         const button = control("lyric-timeline-divider", "divider", word,
           "Shared boundary between " + word.text + " and " + next.text, next);
         dividers.push({ left: word, right: next, button });
@@ -833,7 +950,7 @@ export function createLyricTimeline({
         button.dataset.timelineAction === focused.dataset.timelineAction &&
         button.dataset.neighborId === focused.dataset.neighborId
       ));
-      focusTimelineWord(replacement ?? viewport);
+      focusTimelineItem(replacement ?? viewport);
     }
   }
 
@@ -842,23 +959,27 @@ export function createLyricTimeline({
     return bounds.width ? clamp((clientX - bounds.left) / bounds.width, 0, 1) * duration : 0;
   }
 
-  clipLane.addEventListener("dragover", (event) => {
-    if (!event.dataTransfer.types.includes(clipDragType)) return;
-    event.preventDefault();
-    const allowed = duration > 0 && !busy && !drag;
-    event.dataTransfer.dropEffect = allowed ? "copy" : "none";
-    if (allowed) clipLane.classList.add("is-drop-target");
-  });
-  clipLane.addEventListener("dragleave", (event) => {
-    if (!clipLane.contains(event.relatedTarget)) clipLane.classList.remove("is-drop-target");
-  });
-  clipLane.addEventListener("drop", (event) => {
-    if (!event.dataTransfer.types.includes(clipDragType)) return;
-    event.preventDefault();
-    clipLane.classList.remove("is-drop-target");
-    const id = event.dataTransfer.getData(clipDragType);
-    if (id && duration && !busy && !drag) onClipDrop(id, secondsAt(event.clientX));
-  });
+  function acceptDrop(target, type, onDrop) {
+    target.addEventListener("dragover", (event) => {
+      if (!event.dataTransfer.types.includes(type)) return;
+      event.preventDefault();
+      const allowed = duration > 0 && !busy && !drag;
+      event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+      target.classList.toggle("is-drop-target", allowed);
+    });
+    target.addEventListener("dragleave", (event) => {
+      if (!target.contains(event.relatedTarget)) target.classList.remove("is-drop-target");
+    });
+    target.addEventListener("drop", (event) => {
+      if (!event.dataTransfer.types.includes(type)) return;
+      event.preventDefault();
+      target.classList.remove("is-drop-target");
+      const id = event.dataTransfer.getData(type);
+      if (id && duration && !busy && !drag) onDrop(id, secondsAt(event.clientX));
+    });
+  }
+  acceptDrop(clipLane, clipDragType, onClipDrop);
+  acceptDrop(lane, savedLyricsDragType, onSavedLyricsDrop);
 
   function actionFor(button, seconds = null) {
     const type = button.dataset.timelineAction;
@@ -869,6 +990,21 @@ export function createLyricTimeline({
     const word = words[index];
     const neighbor = words[index + 1];
     if (type === "divider" && neighbor?.id !== button.dataset.neighborId) return null;
+    if (type === "move") {
+      const ids = new Set(selectedWordIds.includes(word.id) ? selectedWordIds : [word.id]);
+      const wordGroup = [];
+      const obstacles = [];
+      let start = range?.start ?? 0;
+      let end = range?.end ?? duration;
+      for (const cue of words) {
+        if (ids.has(cue.id)) {
+          wordGroup.push(cue);
+          start = Math.min(start, cue.start);
+          end = Math.max(end, cue.end);
+        } else obstacles.push(cue);
+      }
+      return { word, type, wordGroup, obstacles, bounds: { start, end } };
+    }
     return {
       word, neighbor, type,
       previousEnd: Math.min(word.start, words[index - 1]?.end ?? range?.start ?? 0),
@@ -880,7 +1016,8 @@ export function createLyricTimeline({
     if (action.clip) return clipTime(action, cuts, action.selected, position === null ? null : position - clipOffset);
     if (action.original) return action.type === "range-out" ? action.original.end
       : action.type === "range-move" && position !== null ? position : action.original.start;
-    return action.type === "end" || action.type === "divider" ? action.word.end : action.word.start;
+    if (action.type === "divider") return (action.word.end + action.neighbor.start) / 2;
+    return action.type === "end" ? action.word.end : action.word.start;
   }
 
   function commit(edits) {
@@ -905,11 +1042,30 @@ export function createLyricTimeline({
     track.classList.remove("is-dragging");
     if (track.hasPointerCapture(operation.pointer)) track.releasePointerCapture(operation.pointer);
     if (operation.type === "scrub") return;
+    if (operation.type === "lyric-draw") {
+      marquee.hidden = true;
+      showSnapBeat(null);
+      const drawn = operation.drawn;
+      if (apply && drawn && drawn.start < drawn.end) {
+        try {
+          onLyricDraw(drawn.start, drawn.end);
+        } catch (error) {
+          onError(error);
+        }
+      }
+      return;
+    }
+    if (operation.type === "marquee") {
+      marquee.hidden = true;
+      if (apply) finishMarquee(operation);
+      return;
+    }
     if (operation.clip) {
+      if (apply && !operation.moved && operation.type === "move") setSelectedCut(operation.selected);
       const committed = apply && operation.edit && commitCuts(operation, operation.edit);
       if (!committed) {
         paintCuts();
-        if (operation.type === "trim") cutButtons[operation.selected]?.body.focus({ preventScroll: true });
+        if (operation.type === "trim" && cutButtons[operation.selected]) focusTimelineItem(cutButtons[operation.selected].body);
       }
       if (operation.edit?.plan) onCutsPreview(null);
       showSnapBeat(null);
@@ -920,13 +1076,14 @@ export function createLyricTimeline({
       if (apply && operation.moved) commitRange(operation.placement, true);
     } else {
       paintWords();
+      showSnapBeat(null);
       if (apply && operation.moved) commit(operation.edits);
+      if (apply && !operation.moved && operation.wordGroup?.length > 1) selectTimelineWord(operation.word.id);
     }
     if (apply && !operation.moved) seek(operation.seekTime);
   }
 
-  function showPlayhead(forceFollow = false) {
-    const time = getTime();
+  function showPlayhead(forceFollow = false, time = getTime()) {
     playhead.hidden = !duration || !Number.isFinite(time);
     if (playhead.hidden) return;
     position(playhead, time);
@@ -939,17 +1096,8 @@ export function createLyricTimeline({
     }
   }
 
-  function followPlayback() {
-    playbackFrame = 0;
-    showPlayhead();
-    if (isPlaying() && !playhead.hidden) {
-      playbackFrame = requestAnimationFrame(followPlayback);
-    }
-  }
-
-  function updatePlayback() {
-    if (playbackFrame) cancelAnimationFrame(playbackFrame);
-    followPlayback();
+  function updatePlayback(time) {
+    showPlayhead(false, time);
   }
 
   function applyZoom(focusTime, anchor = viewport.clientWidth / 2) {
@@ -987,6 +1135,7 @@ export function createLyricTimeline({
       : [];
     path.setAttribute("d", waveformPath(waveform));
     renderBeats();
+    setLyricRecordingMarkers();
     setCuts();
     setRange(nextRange);
     setReviewRange(null);
@@ -1005,8 +1154,58 @@ export function createLyricTimeline({
       closeStyleMenu();
       closeClipMenu();
       clipLane.classList.remove("is-drop-target");
+      lane.classList.remove("is-drop-target");
     }
     updateControls();
+  }
+
+  function setLyricDrawMode(enabled) {
+    if (lyricDrawMode === enabled) return;
+    finishDrag(false);
+    lyricDrawMode = enabled;
+    track.classList.toggle("is-drawing-lyrics", enabled);
+    lane.title = enabled ? "Drag to place the next lyric line" : "";
+  }
+
+  function marqueeLane(event, button) {
+    if (busy || event.pointerType === "touch") return null;
+    if (button && (!event.shiftKey || !["move", "clip-body"].includes(button.dataset.timelineAction))) return null;
+    return clipLane.contains(event.target) ? "clips" : lane.contains(event.target) ? "words" : null;
+  }
+
+  function finishMarquee(operation) {
+    const { start, end, lane: target, button } = operation;
+    if (!operation.moved) {
+      if (button?.dataset.wordId) {
+        selectTimelineWord(button.dataset.wordId, { shiftKey: true });
+        focusTimelineItem(button);
+      } else if (button?.dataset.cutIndex !== undefined) {
+        const action = clipAction(button, start);
+        if (action) {
+          focusTimelineItem(button);
+          selectCut(action.selected, undefined, true);
+          seek(actionTime(action, start));
+        }
+      } else {
+        seek(start);
+      }
+      return;
+    }
+    const left = Math.min(start, end);
+    const right = Math.max(start, end);
+    const intersects = (first, last) => first < right && last > left;
+    if (target === "clips") {
+      const indices = cuts.flatMap((cut, index) =>
+        isShot(cut) && intersects(clipOffset + cut.start, clipOffset + cut.end) ? [index] : []);
+      const primary = (end >= start ? indices.at(-1) : indices[0]) ?? null;
+      selectCut(primary, indices);
+    } else {
+      const ids = words.filter((word) => intersects(word.start, word.end)).map((word) => word.id);
+      const primary = (end >= start ? ids.at(-1) : ids[0]) ?? null;
+      wordAnchor = primary;
+      updateWordSelection(ids, primary, true);
+      if (primary !== null) focusTimelineItem(blocks.get(primary).firstElementChild);
+    }
   }
 
   function moveDrag(clientX, bypass) {
@@ -1020,6 +1219,25 @@ export function createLyricTimeline({
     drag.lastX = clientX;
     const delta = seconds - drag.start;
     track.classList.add("is-dragging");
+    if (drag.type === "marquee" || drag.type === "lyric-draw") {
+      let start = drag.start;
+      let end = seconds;
+      if (drag.type === "lyric-draw") {
+        const snapping = !bypass && snapEnabled();
+        const startBeat = snapping ? snapLyricEdge(start, 0, duration) : null;
+        const endBeat = snapping ? snapLyricEdge(end, 0, duration) : null;
+        start = startBeat ?? start;
+        end = endBeat ?? end;
+        drag.drawn = { start: Math.min(start, end), end: Math.max(start, end) };
+        showSnapBeat(endBeat ?? startBeat);
+      }
+      drag.end = end;
+      marquee.dataset.lane = drag.lane;
+      marquee.hidden = false;
+      position(marquee, Math.min(start, end));
+      marquee.style.width = Math.abs(end - start) / duration * 100 + "%";
+      return;
+    }
     if (drag.clip) {
       const snapToBeat = !bypass && snapEnabled() ? snapClipEdge : null;
       const edit = editClipPlan(cuts, clipFootage, drag, delta, snapToBeat);
@@ -1028,8 +1246,9 @@ export function createLyricTimeline({
       drag.edit = edit;
       showSnapBeat(edit.beat);
       const plan = edit.plan || cuts;
-      const index = drag.type === "reorder" || drag.type === "trim" ? edit.index : drag.selected;
-      paintCuts(plan, index);
+      const index = edit.plan && (drag.type === "move" || drag.type === "trim") ? edit.index : drag.selected;
+      const shown = drag.type === "move" ? (edit.plan ? edit.indices ?? [index] : drag.indices) : [index];
+      paintCuts(plan, shown);
       if (edit.plan || previous?.plan) {
         onCutsPreview(edit.plan);
         const localOffset = drag.seekTime - clipOffset - cuts[drag.selected].start;
@@ -1041,7 +1260,10 @@ export function createLyricTimeline({
       drag.placement = trimPlacement(drag.original, drag.type, boundary + delta, bypass);
       paintRange(drag.placement.value, drag.placement.snappedBeat);
     } else {
-      drag.edits = changedTimings(drag, delta);
+      const snapEdge = !bypass && snapEnabled() ? snapLyricEdge : null;
+      const { edits, beat } = changedTimings(drag, delta, false, snapEdge);
+      drag.edits = edits;
+      showSnapBeat(beat);
       paintWords(drag.edits);
     }
   }
@@ -1051,6 +1273,23 @@ export function createLyricTimeline({
     handledPointerClick = false;
     const button = event.target.closest("[data-timeline-action]");
     if (!duration || drag) return;
+    const start = secondsAt(event.clientX);
+    if (lyricDrawMode && !busy && event.target === lane) {
+      event.preventDefault();
+      viewport.focus({ preventScroll: true });
+      handledPointerClick = true;
+      drag = { pointer: event.pointerId, type: "lyric-draw", lane: "lyric-draw", x: event.clientX, start };
+      track.setPointerCapture(event.pointerId);
+      return;
+    }
+    const target = marqueeLane(event, button);
+    if (target) {
+      event.preventDefault();
+      viewport.focus({ preventScroll: true });
+      drag = { pointer: event.pointerId, type: "marquee", lane: target, button, x: event.clientX, start };
+      track.setPointerCapture(event.pointerId);
+      return;
+    }
     if (!button) {
       if (event.pointerType === "touch") return;
       event.preventDefault();
@@ -1058,24 +1297,24 @@ export function createLyricTimeline({
       paintRange();
       drag = { pointer: event.pointerId, type: "scrub" };
       track.setPointerCapture(event.pointerId);
-      seek(secondsAt(event.clientX));
+      seek(start);
       return;
     }
     if (busy || button.disabled) return;
-    const start = secondsAt(event.clientX);
     const action = actionFor(button, start);
     if (!action) return;
     event.preventDefault();
     if (action.word) {
       const selecting = action.type === "move" && (event.shiftKey || event.ctrlKey || event.metaKey);
-      selectTimelineWord(action.word.id, selecting ? event : {});
-      focusTimelineWord(button);
+      if (!selecting && action.wordGroup?.length > 1) updateWordSelection(selectedWordIds, action.word.id, true);
+      else selectTimelineWord(action.word.id, selecting ? event : {});
+      focusTimelineItem(button);
       if (selecting) {
         handledPointerClick = true;
         return;
       }
     } else {
-      button.focus({ preventScroll: true });
+      focusTimelineItem(button);
     }
     drag = {
       ...action, pointer: event.pointerId, x: event.clientX, start, seekTime: actionTime(action, start),
@@ -1083,7 +1322,7 @@ export function createLyricTimeline({
     };
     track.setPointerCapture(event.pointerId);
     if (action.clip) {
-      selectCut(action.selected);
+      selectCut(action.selected, action.indices, true);
       seek(drag.seekTime);
     }
   });
@@ -1093,7 +1332,7 @@ export function createLyricTimeline({
   });
   track.addEventListener("pointerup", (event) => {
     if (drag && event.pointerId === drag.pointer) {
-      if (drag.moved && (drag.original || drag.clip)) moveDrag(event.clientX, event.altKey);
+      if (drag.moved || drag.type === "lyric-draw") moveDrag(event.clientX, event.altKey);
       handledPointerClick = true;
       finishDrag(true);
     }
@@ -1113,7 +1352,11 @@ export function createLyricTimeline({
     if (button) {
       if (event.detail !== 0) return;
       const action = actionFor(button);
-      if (action) seek(actionTime(action));
+      if (action) {
+        if (action.clip) selectCut(action.selected, action.indices, true);
+        if (action.word) selectTimelineWord(action.word.id);
+        seek(actionTime(action));
+      }
     } else if (event.target !== track || event.detail) {
       seek(secondsAt(event.clientX));
     }
@@ -1126,42 +1369,36 @@ export function createLyricTimeline({
     if (!styleMenu.contains(event.target)) closeStyleMenu();
     if (!clipMenu.contains(event.target)) closeClipMenu();
   });
-  clipMenu.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" || event.key === "Tab") {
-      if (event.key === "Escape") event.preventDefault();
-      closeClipMenu(true);
-    } else if (["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
-      event.preventDefault();
-      clipMenuDelete.focus();
-    }
-  });
-  styleMenu.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" || event.key === "Tab") {
-      if (event.key === "Escape") event.preventDefault();
-      closeStyleMenu(true);
-      return;
-    }
-    const enabled = styleItems.filter((item) => !item.disabled);
-    const current = enabled.indexOf(document.activeElement);
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const direction = event.key === "ArrowDown" ? 1 : -1;
-      enabled[(current + direction + enabled.length) % enabled.length].focus();
-    } else if (event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      (event.key === "Home" ? enabled[0] : enabled.at(-1)).focus();
-    }
-  });
+  for (const [menu, items, close] of [[clipMenu, clipItems, closeClipMenu], [styleMenu, styleItems, closeStyleMenu]]) {
+    menu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" || event.key === "Tab") {
+        if (event.key === "Escape") event.preventDefault();
+        close(true);
+        return;
+      }
+      const enabled = items.filter((item) => !item.disabled);
+      const current = enabled.indexOf(document.activeElement);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const direction = event.key === "ArrowDown" ? 1 : -1;
+        enabled[(current + direction + enabled.length) % enabled.length].focus();
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        (event.key === "Home" ? enabled[0] : enabled.at(-1)).focus();
+      }
+    });
+  }
   viewport.addEventListener("focusin", (event) => {
+    if (movingSelectionFocus) return;
     const button = event.target.closest("[data-timeline-action]");
     const id = button?.dataset.wordId;
-    if (id && id !== selectedWord && !movingWordFocus) selectTimelineWord(id);
+    if (id && id !== selectedWord) selectTimelineWord(id);
     if (button?.dataset.cutIndex !== undefined) {
       const action = clipAction(button, null);
-      if (action) selectCut(action.selected);
+      if (action) selectCut(action.selected, action.indices);
     }
   });
-  viewport.setAttribute("aria-keyshortcuts", "Enter I O V N Y U S Delete Home End ContextMenu Shift+F10" + (toggleReviewLoop ? " L" : ""));
+  viewport.setAttribute("aria-keyshortcuts", "Enter I O L 1 2 3 4 5 Delete Home End ContextMenu Shift+F10");
   viewport.addEventListener("keydown", (event) => {
     if (!duration || event.ctrlKey || event.metaKey) return;
     if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
@@ -1173,16 +1410,21 @@ export function createLyricTimeline({
       if (busy || drag || event.defaultPrevented || event.repeat || event.isComposing
         || event.altKey || event.shiftKey) return;
       const shot = event.target.closest("[data-timeline-action]");
-      if (shot?.dataset.cutIndex !== undefined || event.target === viewport) {
+      const inViewport = event.target === viewport;
+      if (shot?.dataset.cutIndex !== undefined || (inViewport && (selectedCut !== null || !selectedWordIds.length))) {
         const index = shot ? clipAction(shot, null)?.selected : selectedCut;
         if (deleteShot(index)) event.preventDefault();
         return;
       }
       const button = event.target.closest("[data-word-id]:not([data-neighbor-id])");
-      const index = wordIndex.get(button?.dataset.wordId);
+      const id = button?.dataset.wordId ?? (inViewport ? selectedWord : null);
+      const index = wordIndex.get(id);
       if (index === undefined) return;
-      const neighbor = words[index + 1] ?? words[index - 1];
-      if (onWordDelete(button.dataset.wordId)) {
+      const removing = selectedWordIds.includes(id) ? selectedWordIds : [id];
+      const ids = new Set(removing);
+      const neighbor = words.slice(index + 1).find((word) => !ids.has(word.id))
+        ?? words.slice(0, index).findLast((word) => !ids.has(word.id));
+      if (onWordDelete(removing)) {
         event.preventDefault();
         (blocks.get(neighbor?.id)?.firstElementChild ?? viewport).focus({ preventScroll: true });
       }
@@ -1193,7 +1435,7 @@ export function createLyricTimeline({
       finishDrag(false);
       return;
     }
-    if ((drag?.original || drag?.clip) && drag.moved && event.key === "Alt") {
+    if ((drag?.original || drag?.clip || drag?.word || drag?.type === "lyric-draw") && drag.moved && event.key === "Alt") {
       event.preventDefault();
       moveDrag(drag.lastX, true);
       return;
@@ -1205,11 +1447,6 @@ export function createLyricTimeline({
     }
     const time = getTime();
     const key = event.key.toLowerCase();
-    if (key === "l" && !event.altKey && !busy && !drag && toggleReviewLoop) {
-      event.preventDefault();
-      if (!event.repeat) toggleReviewLoop();
-      return;
-    }
     if (handleClipShortcut(event)) return;
     if (!busy && !drag && range && !range.locked && Number.isFinite(time) && (key === "i" || key === "o")) {
       event.preventDefault();
@@ -1230,8 +1467,11 @@ export function createLyricTimeline({
           const edit = editClipPlan(cuts, clipFootage, action, direction * (event.shiftKey ? 3 : 1) / clipFPS, null, direction);
           if (commitCuts(action, edit)) seek(clipTime(action, cuts, selectedCut));
         } else if (!event.altKey) {
-          const edits = changedTimings(action, direction * (event.shiftKey ? 3 : 1) / clipFPS);
-          if (commit(edits)) seek(actionTime({ ...action, word: edits[0] }));
+          const { edits } = changedTimings(action, direction * (event.shiftKey ? 3 : 1) / clipFPS, true);
+          if (commit(edits)) {
+            seek(action.type === "divider" ? edits[0].end
+              : actionTime({ ...action, word: edits.find(({ id }) => id === action.word.id) }));
+          }
         }
       }
     } else if (event.target === viewport && !event.altKey) {
@@ -1243,10 +1483,14 @@ export function createLyricTimeline({
     }
   });
   viewport.addEventListener("keyup", (event) => {
-    if ((drag?.original || drag?.clip) && drag.moved && event.key === "Alt") moveDrag(drag.lastX, false);
+    if ((drag?.original || drag?.clip || drag?.word || drag?.type === "lyric-draw") && drag.moved && event.key === "Alt") {
+      moveDrag(drag.lastX, false);
+    }
   });
   clipTools?.addEventListener("keydown", handleClipShortcut);
-  for (const button of toolButtons) button.addEventListener("click", () => setClipTool(button.dataset.clipTool));
+  for (const button of toolButtons) button.addEventListener("click", () => {
+    if (!busy && !drag && !button.disabled) setClipTool(button.dataset.clipTool);
+  });
   splitButton?.addEventListener("click", splitAtPlayhead);
   deleteButton?.addEventListener("click", () => deleteShot());
   replaceShot?.addEventListener("change", replaceSelectedShot);
@@ -1279,9 +1523,6 @@ export function createLyricTimeline({
     zoom.valueAsNumber = next;
     applyZoom(focusTime, anchor);
   }, { passive: false });
-  for (const event of ["play", "pause", "timeupdate", "seeking", "loadedmetadata", "emptied", "ended"]) {
-    media?.addEventListener(event, updatePlayback);
-  }
   new ResizeObserver(renderRuler).observe(viewport);
   viewport.addEventListener("scroll", () => {
     renderRuler();
@@ -1289,6 +1530,8 @@ export function createLyricTimeline({
     closeClipMenu();
   }, { passive: true });
   updateControls();
-  return { reset, setRange, setWords, setCuts, setSelectedCut, setSelectedWord, setReviewRange, setBusy,
-    updatePlayback, fitRange, getStyleSelection, selectedClip: () => selectedCut, isEditing: () => drag !== null };
+  return { reset, setRange, setWords, setCuts, setSelectedCut, setSelectedWord, setReviewRange, setBusy, setLyricDrawMode,
+    setLyricRecordingMarkers,
+    updatePlayback, fitRange, getStyleSelection, selectedClip: () => selectedCut,
+    selectedClips: () => selectedCuts.slice(), isEditing: () => drag !== null };
 }

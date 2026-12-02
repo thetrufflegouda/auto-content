@@ -154,6 +154,13 @@ function assignLine(words, line) {
   return words.filter((word) => word.line !== line).map(({ id }) => ({ id, line }));
 }
 
+function reserveLine(used) {
+  let line = 0;
+  while (used.has(line)) line += 1;
+  used.add(line);
+  return line;
+}
+
 function sharedCaptionOnset(previous, next, excerptStart) {
   const origin = Number.isFinite(excerptStart) ? excerptStart : 0;
   const previousStart = next.start >= origin && previous.end > origin ? Math.max(previous.start, origin) : previous.start;
@@ -176,13 +183,6 @@ export function planLyricWordGrouping(words, duration, settings, selectedId) {
   const group = groups[groupIndex] ?? (authored.length ? authored : [selected]);
   const position = group.indexOf(selected);
 
-  function freeLine(used) {
-    let line = 0;
-    while (used.has(line)) line += 1;
-    used.add(line);
-    return line;
-  }
-
   const assignmentSettings = { ...settings, duration };
   function join(offset) {
     const target = groupIndex < 0 ? undefined : groups[groupIndex + offset];
@@ -200,9 +200,9 @@ export function planLyricWordGrouping(words, duration, settings, selectedId) {
         group.some(({ id }) => id == null) || target.some(({ id }) => id == null)) return null;
     // Give an affected automatic group an ID so regrouping leaves the other words in their original run.
     const used = new Set(numbers.keys());
-    const targetLine = authoredLine(target[0]) ?? freeLine(used);
+    const targetLine = authoredLine(target[0]) ?? reserveLine(used);
     if (timed.filter((word) => authoredLine(word) === targetLine).length > target.length) return null;
-    const current = currentLine ?? freeLine(used);
+    const current = currentLine ?? reserveLine(used);
     const seeded = [...assignLine(group, current), ...assignLine(target, targetLine)];
     const assigned = new Map(seeded.map(({ id, line }) => [id, line]));
     const planned = words.map((word) => assigned.has(word?.id) ? { ...word, line: assigned.get(word.id) } : word);
@@ -223,17 +223,77 @@ export function planLyricWordGrouping(words, duration, settings, selectedId) {
   )) return result;
 
   const used = new Set(numbers.keys());
-  const isolated = freeLine(used);
+  const isolated = reserveLine(used);
   const prefix = group.slice(0, position);
   const suffix = group.slice(position + 1);
-  const prefixLine = currentLine ?? freeLine(used);
-  const suffixLine = prefix.length && suffix.length ? freeLine(used) : prefixLine;
+  const prefixLine = currentLine ?? reserveLine(used);
+  const suffixLine = prefix.length && suffix.length ? reserveLine(used) : prefixLine;
   result.separate = [
     ...assignLine(prefix, prefixLine),
     { id: selectedId, line: isolated },
     ...assignLine(suffix, suffixLine),
   ];
   return result;
+}
+
+export function planLyricSelectionGrouping(words, duration, settings, selectedIds) {
+  if (selectedIds.length <= 1) return planLyricWordGrouping(words, duration, settings, selectedIds[0]);
+  const selected = new Set(selectedIds);
+  const ordered = [...new Set([...chronologicalLyricWords(words, duration), ...words])]
+    .filter(({ id }) => selected.has(id));
+  const result = {};
+  for (const action of ["previous", "separate", "next"]) {
+    let planned = words;
+    const order = action === "next" ? [...ordered].reverse() : ordered;
+    // Start at the relevant boundary so consecutive selected words can move together.
+    for (const { id } of order) {
+      const changes = planLyricWordGrouping(planned, duration, settings, id)[action];
+      if (!changes?.length) continue;
+      const assigned = new Map(changes.map((word) => [word.id, word.line]));
+      planned = planned.map((word) => assigned.has(word.id) ? { ...word, line: assigned.get(word.id) } : word);
+    }
+    const changes = planned.flatMap(({ id, line }, index) => line === words[index].line ? [] : [{ id, line }]);
+    result[action] = changes.length ? changes : null;
+  }
+  return result;
+}
+
+export function planLyricJoin(words, duration, settings, selectedIds) {
+  const selected = new Set(selectedIds);
+  if (selected.size < 2 || selected.has(null) || selected.has(undefined)) return [];
+  const timed = chronologicalLyricWords(words, duration);
+  const isSelected = ({ id }) => selected.has(id);
+  const members = timed.filter(isSelected);
+  if (new Set(members.map(({ id }) => id)).size !== selected.size || members.length !== selected.size ||
+      timed.indexOf(members.at(-1)) - timed.indexOf(members[0]) + 1 !== members.length) return [];
+
+  const groups = groupLyricPhrases(timed, duration, settings.aspect,
+    (text) => captionWordText(text, settings.letterCase), { authoredRuns: true })
+    .map((phrase) => phrase.map(({ source }) => source));
+  const affected = groups.filter((group) => group.some(isSelected));
+  const uniqueLine = (group) => {
+    const line = authoredLine(group[0]);
+    return groups.some((other) => other !== group && authoredLine(other[0]) === line) ? undefined : line;
+  };
+  if (affected.length === 1 && affected[0].length === members.length && uniqueLine(affected[0]) !== undefined) return [];
+
+  const used = new Set(lyricLineNumbers(words, duration).keys());
+  const changes = assignLine(members, reserveLine(used));
+  for (const group of affected) {
+    const prefix = group.slice(0, group.findIndex(isSelected));
+    const suffix = group.slice(group.findLastIndex(isSelected) + 1);
+    if (!prefix.length && !suffix.length) continue;
+
+    // Keep the remainders as the same visible runs. A reused ID must not
+    // link a leftover piece of the edited run to a distant caption.
+    const line = uniqueLine(group);
+    if (prefix.length) changes.push(...assignLine(prefix, line ?? reserveLine(used)));
+    if (suffix.length) {
+      const suffixLine = prefix.length || line === undefined ? reserveLine(used) : line;
+      changes.push(...assignLine(suffix, suffixLine));
+    }
+  }
+  return changes.some(({ id }) => id == null) ? [] : changes;
 }
 
 export function planLyricLineEdits(words, duration, settings, selectedId) {

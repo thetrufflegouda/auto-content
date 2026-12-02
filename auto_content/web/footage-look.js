@@ -1,4 +1,6 @@
-const keys = ["exposure", "contrast", "saturation", "warmth", "blur", "grain", "vignette"];
+const signedPercent = ["contrast", "highlights", "shadows", "saturation", "warmth", "tint"];
+const unsignedPercent = ["sharpness", "blur", "grain", "vignette"];
+const keys = ["exposure", ...signedPercent, ...unsignedPercent];
 const presets = {
   natural: {},
   cinema: { exposure: -.1, contrast: .32, saturation: -.23, vignette: 25 },
@@ -9,7 +11,7 @@ const presets = {
 };
 
 function displayValue(key, value) {
-  const sign = value > 0 && !["blur", "grain", "vignette"].includes(key) ? "+" : "";
+  const sign = value > 0 && !unsignedPercent.includes(key) ? "+" : "";
   const amount = key === "exposure" ? value.toFixed(2) + " EV" : value + "%";
   return sign + amount;
 }
@@ -19,9 +21,10 @@ export function createFootageLookControls(panel, changed) {
     key,
     control: panel.querySelector(`[data-footage-value="${key}"]`),
     display: panel.querySelector(`output[for="footage-${key}"]`),
-    unit: ["contrast", "saturation", "warmth"].includes(key) ? 100 : 1,
+    unit: signedPercent.includes(key) ? 100 : 1,
   }));
   const buttons = Array.from(panel.querySelectorAll("[data-footage-preset]"));
+  let pending = null;
 
   function get() {
     const values = inputs.filter(({ control }) => control.valueAsNumber !== 0)
@@ -43,18 +46,29 @@ export function createFootageLookControls(panel, changed) {
   }
 
   function load(look) {
+    pending = null;
     for (const { key, control, unit } of inputs) control.valueAsNumber = (look?.[key] ?? 0) * unit;
     showValues();
   }
 
   for (const button of buttons) button.addEventListener("click", () => {
     load(presets[button.dataset.footagePreset]);
-    changed();
+    changed(true);
   });
-  for (const { control } of inputs) control.addEventListener("input", () => {
-    showValues();
-    changed();
-  });
+  for (const { control } of inputs) {
+    control.addEventListener("input", () => {
+      pending = control;
+      showValues();
+      changed(false);
+    });
+    const commit = () => {
+      if (pending !== control) return;
+      pending = null;
+      changed(true);
+    };
+    control.addEventListener("change", commit);
+    control.addEventListener("blur", commit);
+  }
   load();
   return { get, load };
 }

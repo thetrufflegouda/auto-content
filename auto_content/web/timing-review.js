@@ -59,7 +59,7 @@ export function createTimingReview({
     update();
   }
 
-  loopButton.title = "Loop from In to Out (L)";
+  loopButton.title = "Loop from In to Out";
   loopButton.addEventListener("click", toggle);
   speedSelect.addEventListener("change", () => {
     const rate = Number(speedSelect.value);
@@ -77,5 +77,5 @@ export function createTimingReview({
     void audio.play().catch(onError);
   });
 
-  return { update, setAuditionRange, beforePlay, keepInLoop, toggle, reset };
+  return { update, setAuditionRange, beforePlay, keepInLoop, reset };
 }

@@ -22,11 +22,14 @@ CAPTION_STYLE_COLORS = {
     "textOutlineColor": "#000000", "textShadowColor": "#000000", "textGlowColor": "#f5f7fa",
 }
 CAPTION_MOTIONS = {"none", "fade", "pop", "slide", "blur"}
-CAPTION_CASES = {"original", "lowercase", "uppercase"}
+CAPTION_TEXT_CHOICES = {
+    "letterCase": {"original", "lowercase", "uppercase"},
+    "layout": {"justify", "center", "left", "right"},
+}
 CAPTION_TEXTURES = {"textBlur": "Text blur", "textGrain": "Text grain"}
 WORD_STYLE_FIELDS = {
-    "font", "letterCase", "accent", "textMotion",
-    *CAPTION_TEXTURES, *CAPTION_STYLE_NUMBERS, *CAPTION_STYLE_COLORS,
+    "font", "accent", "textMotion", "lineSpacing",
+    *CAPTION_TEXT_CHOICES, *CAPTION_TEXTURES, *CAPTION_STYLE_NUMBERS, *CAPTION_STYLE_COLORS,
 }
 
 
@@ -79,11 +82,14 @@ def caption_text_patch(patch):
     values = caption_style_patch(patch)
     if "font" in patch:
         values["font"] = font_family(patch["font"])
-    if "letterCase" in patch:
-        value = patch["letterCase"]
-        if not isinstance(value, str) or value not in CAPTION_CASES:
-            raise ValueError("Choose a supported value for letterCase.")
-        values["letterCase"] = value
+    for key, choices in CAPTION_TEXT_CHOICES.items():
+        if key in patch:
+            value = patch[key]
+            if not isinstance(value, str) or value not in choices:
+                raise ValueError(f"Choose a supported value for {key}.")
+            values[key] = value
+    if "lineSpacing" in patch:
+        values["lineSpacing"] = caption_number(patch["lineSpacing"], "lineSpacing")
     if "accent" in patch:
         value = patch["accent"]
         if not isinstance(value, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", value):

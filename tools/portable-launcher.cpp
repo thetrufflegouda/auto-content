@@ -13,7 +13,7 @@ constexpr size_t windows_path_limit = 32768;
 constexpr DWORD crt_version_high = AUTO_CONTENT_CRT_VERSION_HIGH;
 constexpr DWORD crt_version_low = AUTO_CONTENT_CRT_VERSION_LOW;
 constexpr wchar_t usage[] = L"Usage: Auto Content.exe [--headless] [--data-dir PATH] "
-                            L"[--model-dir PATH] [--port NUMBER]";
+                            L"[--model-dir PATH] [--port NUMBER] [PROJECT.acproject]";
 
 bool valid_handle(HANDLE handle) {
     return handle && handle != INVALID_HANDLE_VALUE;
@@ -31,7 +31,7 @@ struct Handle {
 
 struct Options {
     bool headless = false;
-    std::wstring data_dir, model_dir, port;
+    std::wstring data_dir, model_dir, port, project;
 };
 
 std::wstring absolute_path(const std::wstring& input) {
@@ -47,6 +47,16 @@ bool valid_port(const std::wstring& text) {
     return std::stoul(text) <= 65535;
 }
 
+bool project_argument(std::wstring_view value) {
+    constexpr std::wstring_view suffix = L".acproject";
+    if (value.size() <= suffix.size() || value.starts_with(L"-") || value.find(L'"') != std::wstring_view::npos) {
+        return false;
+    }
+    const auto ending = value.substr(value.size() - suffix.size());
+    const int length = static_cast<int>(suffix.size());
+    return CompareStringOrdinal(ending.data(), length, suffix.data(), length, TRUE) == CSTR_EQUAL;
+}
+
 bool parse_options(int count, wchar_t** arguments, Options& options) {
     bool parsed_headless = false;
     for (int index = 1; index < count; ++index) {
@@ -54,6 +64,12 @@ bool parse_options(int count, wchar_t** arguments, Options& options) {
         if (flag == L"--headless") {
             if (parsed_headless) return false;
             parsed_headless = true;
+            continue;
+        }
+        if (project_argument(flag)) {
+            if (!options.project.empty()) return false;
+            options.project = absolute_path(flag);
+            if (options.project.empty()) return false;
             continue;
         }
         std::wstring* destination = nullptr;
@@ -187,7 +203,8 @@ int launch(const Options& options) {
     if (options.headless) command += L" --headless";
     for (const auto& argument : {std::pair{L" --data-dir ", &options.data_dir},
                                  std::pair{L" --model-dir ", &options.model_dir},
-                                 std::pair{L" --port ", &options.port}}) {
+                                 std::pair{L" --port ", &options.port},
+                                 std::pair{L" --project ", &options.project}}) {
         if (argument.second->empty()) continue;
         command += argument.first;
         append_argument(command, *argument.second);

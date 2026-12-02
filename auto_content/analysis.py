@@ -6,6 +6,7 @@ import math
 import stat
 import subprocess
 import unicodedata
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ MAX_WAVEFORM_PEAKS = 4_096
 SILENCE_PEAK = 1e-5
 _LYRIC_VAD_THRESHOLD = 0.35
 _AUTO_TAIL_MIN_VOICE_SECONDS = 1.0
+_AUTO_TAIL_REPLAY_SECONDS = 7.5
 
 
 def _validate_excerpt(start: float, duration: float) -> None:
@@ -231,6 +233,12 @@ def _lyric_key(text: str) -> str:
     return "".join(char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum())
 
 
+def _has_reviewable_phrase(words: list[dict]) -> bool:
+    # Instrumental mixes can produce a few confident guesses in a short burst.
+    unique = {_lyric_key(word["text"]) for word in words} - {""}
+    return len(unique) >= 3 and words[-1]["end"] - words[0]["start"] >= 0.75
+
+
 def _draft_lyrics(
     samples: np.ndarray,
     duration: float,
@@ -288,9 +296,7 @@ def _draft_lyrics(
                 words.append({"text": text, "start": float(word_start), "end": float(word_end)})
     words.sort(key=lambda word: (word["start"], word["end"]))
     if review_unfiltered:
-        # Instrumental mixes can produce a few confident guesses in a short burst.
-        unique = {_lyric_key(word["text"]) for word in words} - {""}
-        if len(unique) < 3 or words[-1]["end"] - words[0]["start"] < 0.75:
+        if not _has_reviewable_phrase(words):
             return [], info.language
         for word in words:
             word["review"] = True
@@ -299,14 +305,32 @@ def _draft_lyrics(
 
 def _recover_lyric_tail(samples: np.ndarray, duration: float, model, words: list[dict], language: str) -> list[dict]:
     """Find an untranscribed ending while keeping the first pass intact."""
-    if len(words) < 2 or not language:
+    if not words:
         return []
     rate = WHISPER_SAMPLE_RATE
     end_sample = min(samples.size, round(duration * rate))
     end = end_sample / rate
-    last_end = words[-1]["end"]
-    # Retain enough context for the previous words and cap the second model pass.
-    start_sample = round(max(0, last_end - 0.8, end - 7.5) * rate)
+    last_end = max(word["end"] for word in words)
+    if end - last_end > _AUTO_TAIL_REPLAY_SECONDS:
+        # Voice activity can discard an entire later phrase in a dense mix.
+        # Keep a short lead-in and require confidence in the newly heard words.
+        start_sample = round(max(0, last_end - 0.8) * rate)
+        start = start_sample / rate
+        try:
+            replay, _ = _draft_lyrics(
+                samples[start_sample:end_sample], end - start, model,
+                vad_filter=False, minimum_probability=0.55, review_unfiltered=True,
+            )
+        except (IndexError, RuntimeError):
+            return []
+        recovered = [{**word, "start": word["start"] + start, "end": word["end"] + start}
+                     for word in replay if word["start"] + start >= last_end]
+        return recovered if _has_reviewable_phrase(recovered) else []
+
+    if len(words) < 2 or not language:
+        return []
+    # For a shorter ending, match the two preceding words to corroborate the timing.
+    start_sample = round(max(0, last_end - 0.8, end - _AUTO_TAIL_REPLAY_SECONDS) * rate)
     start = start_sample / rate
     if end - last_end < _AUTO_TAIL_MIN_VOICE_SECONDS or words[-2]["start"] < start:
         return []
@@ -365,8 +389,57 @@ def _recover_lyric_tail(samples: np.ndarray, duration: float, model, words: list
     return recovered if len(recovered) >= 2 else []
 
 
+def _refine_auto_lyric_openers(
+    samples: np.ndarray, duration: float, model, words: list[dict], language: str,
+) -> list[dict]:
+    from .lyric_alignment import _ordered_matches
+
+    result = [dict(word) for word in words]
+    lines = [list(group) for _, group in groupby(result, key=lambda word: word.get("line"))]
+    rate = WHISPER_SAMPLE_RATE
+    for index, line in enumerate(lines[1:], 1):
+        previous, opening = lines[index - 1][-1], line[0]
+        # On a sung phrase, the aligner may stretch its first word backwards
+        # over the instrumental gap until it touches the previous phrase.
+        if opening["end"] - opening["start"] < 1.4 or abs(opening["start"] - previous["end"]) > 0.12:
+            continue
+        next_line = lines[index + 1] if index + 1 < len(lines) else []
+        support = (line + next_line[:2])[:5]
+        if len(support) < 3 or abs(support[1]["start"] - opening["end"]) > 0.20:
+            continue
+        start_sample = round((previous["end"] + 0.08) * rate)
+        start = start_sample / rate
+        end = min(duration, samples.size / rate, support[-1]["end"] + 0.45, previous["end"] + 6.0)
+        try:
+            replay, _ = _draft_lyrics(
+                samples[start_sample:round(end * rate)], end - start, model,
+                language=language, vad_filter=False, minimum_probability=0.40,
+            )
+        except (IndexError, RuntimeError):
+            continue
+        pairs, ambiguous = _ordered_matches(
+            [_lyric_key(word["text"]) for word in replay], [_lyric_key(word["text"]) for word in support],
+        )
+        if ambiguous or not pairs or pairs[0][1] != 0:
+            continue
+        reopened = replay[pairs[0][0]]
+        corrected_start = reopened["start"] + start
+        if (corrected_start < opening["start"] + 0.35 or corrected_start > opening["end"] - 0.08
+                or abs(reopened["end"] + start - opening["end"]) > 0.20):
+            continue
+        # Two nearby words must still agree in both position and text.
+        confirmed = sum(
+            abs(replay[heard]["start"] + start - support[expected]["start"]) <= 0.25
+            and abs(replay[heard]["end"] + start - support[expected]["end"]) <= 0.25
+            for heard, expected in pairs[1:]
+        )
+        if confirmed >= 2:
+            opening.update(start=corrected_start, review=True)
+    return result
+
+
 def transcribe_lyrics(
-    audio: Path, start: float, duration: float, model_dir: Path
+    audio: Path, start: float, duration: float, model_dir: Path, *, settings: dict | None = None,
 ) -> list[dict]:
     """Draft word-timed lyrics with the installed local model."""
     _validate_excerpt(start, duration)
@@ -379,11 +452,23 @@ def transcribe_lyrics(
     if not words:
         # Voice activity can miss sung vocals in a dense mix. Require a
         # confident phrase and flag it before presenting an unfiltered pass.
-        words, _ = _draft_lyrics(samples, duration, model, vad_filter=False,
-                                 minimum_probability=0.55, review_unfiltered=True)
-        return words
-    tail = _recover_lyric_tail(samples, duration, model, words, language)
-    return words + tail if tail else words
+        words, language = _draft_lyrics(samples, duration, model, vad_filter=False,
+                                       minimum_probability=0.55, review_unfiltered=True)
+    else:
+        words = words + _recover_lyric_tail(samples, duration, model, words, language)
+
+    plain_words = []
+    for word in words:
+        text = "".join(char for char in word["text"] if not unicodedata.category(char).startswith("P")).strip()
+        if text:
+            plain_words.append({**word, "text": text.lower()})
+    if settings is None or not plain_words:
+        return plain_words
+
+    from .render import assign_auto_lyric_lines
+
+    grouped = assign_auto_lyric_lines(plain_words, duration, settings)
+    return _refine_auto_lyric_openers(samples, duration, model, grouped, language)
 
 
 def align_supplied_lyrics(

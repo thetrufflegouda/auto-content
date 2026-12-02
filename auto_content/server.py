@@ -26,17 +26,20 @@ from .batch_store import (
     batch_fields, initialize_batch_drafts, public_batch_draft, read_batch_draft, read_batch_snapshot, store_batch_draft,
     write_batch_draft,
 )
-from .caption_style import caption_number, caption_text_patch, font_family, word_style_override
+from .caption_style import caption_text_patch, font_family, word_style_override
 from .clip_remux import CLIP_WINDOW_DURATION, CLIP_WINDOW_STEP
 from .draft_store import (
-    DraftConflict, draft_paths, editor_fields, expect_revision, public_draft, read_draft, repeated_write, store_draft,
-    write_draft,
+    DraftConflict, clear_draft, draft_paths, editor_fields, expect_revision, public_draft, read_draft, repeated_write,
+    store_draft,
 )
 from .export_destination import ExportDestination
 from .render import DEFAULT_LINE_SPACING, FPS, _frame_count
 from .fonts import caption_font_scale, installed_families
-from .footage_style import footage_look
-from .version_store import initialize_versions, read_versions, store_versions, version_name
+from .footage_style import cut_footage_look, footage_look
+from .lyric_group_store import add_lyric_group, initialize_lyric_groups, read_lyric_groups, restore_lyric_groups
+from .version_store import (
+    inactive_drafts, initialize_versions, read_versions, store_versions, swap_section_draft, version_name,
+)
 from .worker import MAX_BIN_ROOTS, _media_signature, model_ready
 
 
@@ -59,7 +62,6 @@ SETTINGS_CHOICES = {
     "aspect": {"9:16", "1:1", "16:9"}, "framing": {"fill", "fit"},
     "cutRhythm": {"adaptive", "fixed"},
     "captions": {"reveal", "single", "karaoke", "plain", "off"}, "position": {"bottom", "middle", "top"},
-    "layout": {"justify", "center", "left", "right"},
 }
 
 
@@ -107,8 +109,6 @@ def _settings(patch, base=None):
         result["lyricBox"] = _lyric_box(patch["lyricBox"])
     if "footageLook" in patch:
         result["footageLook"] = footage_look(patch["footageLook"])
-    if "lineSpacing" in patch:
-        result["lineSpacing"] = caption_number(patch["lineSpacing"], "lineSpacing")
     result.update(caption_text_patch(patch))
     return result
 
@@ -220,6 +220,7 @@ def _timeline_cuts(cuts, duration, footage, *, trim_to=None, allow_gaps=True):
         source_start = _time(cut.get("source_start"), "clip source start")
         if file is None and source_start != 0:
             raise ValueError("A timeline gap must start at zero in its source.")
+        look = cut_footage_look(cut)
         if max(start, end) > duration + 1 / FPS:
             raise ValueError(f"Cut {number} must stay inside the excerpt.")
         first = _frame_count(start)
@@ -232,10 +233,13 @@ def _timeline_cuts(cuts, duration, footage, *, trim_to=None, allow_gaps=True):
         last = _frame_count(end)
         if first != previous or not first < last <= final_frame:
             raise ValueError(f"Cut {number} must join the previous cut and stay inside the excerpt.")
-        output.append({
+        clip = {
             "file": footage[file] if file is not None else None, "source_start": source_start,
             "start": first / FPS, "end": last / FPS,
-        })
+        }
+        if look is not None:
+            clip["footageLook"] = look
+        output.append(clip)
         previous = last
     if previous != final_frame:
         raise ValueError("The last cut must reach the end of the excerpt.")
@@ -456,6 +460,7 @@ class AppSession:
             """)
             initialize_batch_drafts(conn)
             initialize_versions(conn)
+            initialize_lyric_groups(conn)
         self._lock = threading.Lock()
         self._closed = False
         self._jobs = {}
@@ -510,18 +515,29 @@ class AppSession:
             return read_draft(conn, self.data_dir.parent)
 
     def draft(self):
+        root = self.data_dir.parent
         with self._connect() as conn, conn:
             conn.execute("BEGIN")
-            revision, draft = read_draft(conn, self.data_dir.parent)
+            revision, draft = read_draft(conn, root)
             result = public_draft(revision, draft)
             association = draft["section"] if draft is not None else None
-            if association is not None:
+            versions = read_versions(conn, root)
+            parked = [entry["draft"]["section"] for entry in versions.get("sectionDrafts", [])
+                      if entry["number"] == versions["active"]]
+            archived = {}
+            for reference in (association, *parked):
+                if reference is None or reference["id"] in archived:
+                    continue
                 row = conn.execute("""
                     SELECT id, name, audio_path, start, duration, settings, revision FROM song_sections
                     WHERE id = ? AND revision = ? AND archived = 1
-                """, (association["id"], association["revision"])).fetchone()
+                """, (reference["id"], reference["revision"])).fetchone()
                 if row is not None:
-                    result["archivedSection"] = {**self._section_summary(row), "archived": True}
+                    archived[reference["id"]] = {**self._section_summary(row), "archived": True}
+            if association is not None and association["id"] in archived:
+                result["archivedSection"] = archived.pop(association["id"])
+            if archived:
+                result["archivedSections"] = list(archived.values())
             return result
 
     def save_project_file(self, path: Path, revision: int):
@@ -536,7 +552,9 @@ class AppSession:
             if draft is None:
                 raise ValueError("Start an edit before saving a project.")
             versions = read_versions(conn, root)
-            snapshots = [draft, *(entry["draft"] for entry in versions["inactive"])]
+            lyric_groups = read_lyric_groups(conn)
+            snapshots = [draft, *inactive_drafts(versions)]
+            parked = {id(entry["draft"]) for entry in versions.get("sectionDrafts", [])}
             for snapshot in snapshots:
                 association = snapshot["section"]
                 if association is None:
@@ -548,13 +566,23 @@ class AppSession:
                 section = self._section_record(conn, identifier, include_archived=True)
                 _, board = read_batch_snapshot(conn, root, identifier, section_revision)
                 if section is None or section["revision"] != section_revision:
-                    if board is not None:
+                    if board is not None or id(snapshot) in parked:
                         raise DraftConflict("The saved song section changed. Open its current revision before saving this project.")
                     snapshot["section"] = None
                     continue
                 archived = section.pop("archived")
                 project_sections[key] = {"section": section, "draft": board, "archived": archived}
-        save_project(path, draft, project_versions=versions, project_sections=list(project_sections.values()))
+        save_project(path, draft, project_versions=versions, project_sections=list(project_sections.values()),
+                     lyric_groups=lyric_groups)
+
+    def new_project(self, revision):
+        root = self.data_dir.parent
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = clear_draft(conn, root, revision, _settings({}))
+            store_versions(conn, root, {"active": 1, "inactive": []})
+            restore_lyric_groups(conn, [])
+        return current
 
     def open_project_file(self, path: Path, revision: int):
         from .project_file import read_project
@@ -567,7 +595,8 @@ class AppSession:
         if project_batch is not None:
             project_sections.append(project_batch)
         versions = draft.pop("projectVersions", {"active": 1, "inactive": []})
-        snapshots = [draft, *(entry["draft"] for entry in versions["inactive"])]
+        lyric_groups = draft.pop("lyricGroups", [])
+        snapshots = [draft, *inactive_drafts(versions)]
         for snapshot in snapshots:
             snapshot["settings"] = _settings(snapshot["settings"], {})
             snapshot["writeId"] = None
@@ -591,7 +620,18 @@ class AppSession:
                         plan.update(sectionId=section["id"], sectionRevision=section["revision"])
             saved = store_draft(conn, root, revision, draft)
             store_versions(conn, root, versions)
+            restore_lyric_groups(conn, lyric_groups)
             return public_draft(*saved)
+
+    def lyric_groups(self):
+        with self._connect() as conn:
+            return {"groups": read_lyric_groups(conn)}
+
+    def save_lyric_group(self, body):
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            identifier = add_lyric_group(conn, body)
+            return {"id": identifier, "groups": read_lyric_groups(conn)}
 
     def _restore_project_section(self, conn, root, bundle):
         section = bundle["section"]
@@ -726,8 +766,21 @@ class AppSession:
         elif plan is not None and fingerprint != previous_fingerprint:
             raise ValueError("Keep the draft’s recording or start a separate edit before replacing its cut plan.")
         draft.update(audioFingerprint=fingerprint, plan=plan, writeId=write_id)
-        with self._connect() as conn:
-            return public_draft(*write_draft(conn, self.data_dir.parent, revision, draft))
+        root = self.data_dir.parent
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            saved = store_draft(conn, root, revision, draft)
+            former = previous["section"] if previous else None
+            target = draft["section"]["id"] if draft["section"] else None
+            if former is not None and former["id"] != target:
+                # Loading a different recording also leaves the old named timeline available.
+                # The Delete action archives the saved section before deliberately detaching it.
+                if conn.execute("SELECT 1 FROM song_sections WHERE id = ? AND revision = ? AND archived = 0",
+                                (former["id"], former["revision"])).fetchone():
+                    versions = read_versions(conn, root)
+                    swap_section_draft(versions, target, previous, consume_incoming=False)
+                    store_versions(conn, root, versions)
+            return public_draft(*saved)
 
     def resume_draft(self, body):
         revision, draft = self._read_draft()
@@ -966,6 +1019,71 @@ class AppSession:
             """)
             return [self._section_summary(row) for row in rows]
 
+    def activate_section(self, body):
+        identifier = body.get("id")
+        if identifier is not None and (not isinstance(identifier, str) or not identifier):
+            raise ValueError("Choose a saved song section.")
+        root = self.data_dir.parent
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            revision, outgoing = read_draft(conn, root)
+            expect_revision(body.get("revision"), revision)
+            previous = outgoing["section"] if outgoing else None
+            section = None
+            if identifier is not None:
+                section = self._section_record(conn, identifier, include_archived=True)
+                if section is None:
+                    raise ValueError("That saved song section is unavailable.")
+                _check_section_revision(body.get("sectionRevision"), section["revision"])
+            target = {"id": identifier, "revision": section["revision"]} if section else None
+            if target == previous:
+                return {"restored": False, "revision": revision}
+
+            versions = read_versions(conn, root)
+            same_section = previous is not None and previous["id"] == identifier
+            incoming = swap_section_draft(versions, identifier, None if same_section else outgoing)
+            if same_section:
+                incoming = outgoing
+            if incoming is None:
+                if section is None:
+                    incoming = outgoing
+                elif section["archived"]:
+                    raise ValueError("That archived section has no timeline in the current version.")
+                else:
+                    incoming = self._initial_section_draft(section, outgoing)
+            if section and incoming["audioFingerprint"] != section["fingerprint"]:
+                raise ValueError("The section timeline belongs to a different soundtrack.")
+            updated = self._bind_section(incoming, target)
+            saved_revision, _ = store_draft(conn, root, revision, updated)
+            store_versions(conn, root, versions)
+        return {"restored": True, "revision": saved_revision}
+
+    @staticmethod
+    def _initial_section_draft(section, previous):
+        start = section["start"]
+        end = start + section["duration"]
+        words = [{**word, "start": start + word["start"], "end": start + word["end"]}
+                 for word in section["words"]]
+        existing = previous or {}
+        retained = {key: existing[key] for key in ("vocal", "lyricsMode", "lyricsScope", "lyricsText")
+                    if existing.get("audioFingerprint") == section["fingerprint"] and key in existing}
+        draft = editor_fields({
+            **retained, "audio": section["audioPath"], "footage": existing.get("footage", []),
+            "range": {"start": start, "end": end, "inPlaced": True, "outPlaced": True},
+            "playhead": start, "lyrics": words, "lyricsCurrent": True,
+            "lyricsCoverage": {"start": start, "end": end},
+        })
+        return {**draft, "audioFingerprint": section["fingerprint"], "settings": section["settings"], "plan": None}
+
+    @staticmethod
+    def _bind_section(draft, target):
+        plan = draft["plan"]
+        if plan is not None and (plan.get("sectionId"), plan.get("sectionRevision")) != (
+            (target["id"], target["revision"]) if target else (None, None)
+        ):
+            plan = {**plan, "sectionId": None, "sectionRevision": None}
+        return {**draft, "section": target, "plan": plan, "writeId": None}
+
     @staticmethod
     def _section_summary(row):
         identifier, name, audio_path, start, duration, settings, revision = row
@@ -1042,7 +1160,7 @@ class AppSession:
         root = self.data_dir.parent
         versions = read_versions(conn, root)
         previous = {"id": identifier, "revision": revision}
-        drafts = [entry["draft"] for entry in versions["inactive"] if entry["draft"]["section"] == previous]
+        drafts = [draft for draft in inactive_drafts(versions) if draft["section"] == previous]
         if not drafts:
             return
 
@@ -1109,10 +1227,21 @@ class AppSession:
         elif "cuts" in body:
             raise ValueError("Prepare footage to save manually edited cuts.")
         identifier = body.get("id")
-        timing = (source["fingerprint"], start, duration)
+        fingerprint = source["fingerprint"]
+        bound_revision = None
+        root = self.data_dir.parent
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if "draftRevision" in body:
+                current, editor = read_draft(conn, root)
+                expect_revision(body["draftRevision"], current)
+                bounds = editor["range"] if editor else None
+                if (not bounds or not bounds["inPlaced"] or not bounds["outPlaced"]
+                        or editor["audioFingerprint"] != fingerprint
+                        or abs(bounds["start"] - start) > 1e-6 or abs(bounds["end"] - start - duration) > 1e-6):
+                    raise DraftConflict("The working timeline changed. Check In and Out and save the section again.")
             existing = None
+            range_changed = False
             if identifier is not None:
                 if not isinstance(identifier, str):
                     raise ValueError("Choose a saved song section to update.")
@@ -1123,21 +1252,36 @@ class AppSession:
                 ).fetchone()
                 if existing is None:
                     raise ValueError("That saved song section is unavailable.")
-                if existing[:3] != timing:
-                    raise ValueError("This recording or excerpt belongs in a new song section.")
-                _check_section_revision(body.get("revision"), existing[3])
+                old_fingerprint, old_start, old_duration, old_revision, old_settings, old_beats, old_cuts = existing
+                if old_fingerprint != fingerprint:
+                    raise ValueError("This recording belongs in a new song section.")
+                range_changed = (abs(start - old_start) > 1e-6 or abs(duration - old_duration) > 1e-6
+                                 or _frame_count(duration) != _frame_count(old_duration))
+                revision = body.get("revision")
+                if range_changed and revision is None:
+                    raise ValueError("Send the saved song section’s revision to update In and Out.")
+                _check_section_revision(revision, old_revision)
+                if not range_changed:
+                    start, duration = old_start, old_duration
             inherited = analysis.request["settings"] if analysis is not None else None
             if existing is not None and analysis is None:
-                inherited = json.loads(existing[4])
+                inherited = json.loads(old_settings)
             settings = _settings(body.get("settings", {}), _settings_base(body, inherited))
             words = assign_auto_lyric_lines(_timed_words(body.get("words"), duration), duration, settings)
-            if cuts is None and existing is not None:
+            if cuts is None and existing is not None and not range_changed:
                 # Updating timing or style without footage must keep the already approved grid.
-                beats, cuts = json.loads(existing[5]), json.loads(existing[6])
+                beats, cuts = json.loads(old_beats), json.loads(old_cuts)
             elif cuts is None:
-                starts = beat_cut_starts(duration, beats, settings["every"],
-                                         cut_rhythm=settings["cutRhythm"], rhythm=rhythm)
-                ends = [*starts[1:], _frame_count(duration) / FPS]
+                final_frame = _frame_count(duration)
+                if existing is None:
+                    starts = beat_cut_starts(duration, beats, settings["every"],
+                                             cut_rhythm=settings["cutRhythm"], rhythm=rhythm)
+                else:
+                    # Keep approved cuts at their soundtrack positions and extend the outer shots to the new range.
+                    shift = _frame_count(start - old_start)
+                    boundaries = (_frame_count(cut["start"]) - shift for cut in json.loads(old_cuts)[1:])
+                    starts = [0.0, *(frame / FPS for frame in boundaries if 0 < frame < final_frame)]
+                ends = [*starts[1:], final_frame / FPS]
                 cuts = [{"start": first, "end": last} for first, last in zip(starts, ends)]
             values = (name, source["audio"], json.dumps(settings), json.dumps(beats),
                       json.dumps(words), json.dumps(cuts))
@@ -1146,40 +1290,61 @@ class AppSession:
                 conn.execute("""
                     INSERT INTO song_sections (id, fingerprint, start, duration, name, audio_path, settings, beats, words, cuts)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (identifier, *timing, *values))
+                """, (identifier, fingerprint, start, duration, *values))
             else:
-                self._preserve_inactive_version_section(conn, identifier, existing[3])
+                self._preserve_inactive_version_section(conn, identifier, old_revision)
                 conn.execute("""
-                    UPDATE song_sections SET name = ?, audio_path = ?, settings = ?, beats = ?, words = ?, cuts = ?,
-                        revision = revision + 1
+                    UPDATE song_sections SET start = ?, duration = ?, name = ?, audio_path = ?, settings = ?,
+                        beats = ?, words = ?, cuts = ?, revision = revision + 1
                     WHERE id = ?
-                """, (*values, identifier))
-        return {"id": identifier, "sections": self.sections()}
+                """, (start, duration, *values, identifier))
+            if "draftRevision" in body:
+                previous = editor["section"]
+                if previous is not None and previous["id"] != identifier:
+                    versions = read_versions(conn, root)
+                    swap_section_draft(versions, identifier, editor)
+                    store_versions(conn, root, versions)
+                target = {"id": identifier, "revision": 1 if existing is None else old_revision + 1}
+                draft = self._bind_section({**editor, "lyricsCurrent": True}, target)
+                bound_revision, _ = store_draft(conn, root, current, draft)
+        return {"id": identifier, "sections": self.sections(),
+                **({"draftRevision": bound_revision} if bound_revision is not None else {})}
 
-    def _relink_section(self, section, audio_path):
-        if audio_path == section["audioPath"]:
+    def _relink_section(self, section, sources):
+        audio_path = sources["audio"]
+        if audio_path == section["audioPath"] or sources["fingerprint"] != section["fingerprint"]:
             return
         with self._connect() as conn, conn:
             conn.execute("""
-                UPDATE song_sections SET audio_path = ? WHERE id = ? AND audio_path = ? AND fingerprint = ?
-            """, (audio_path, section["id"], section["audioPath"], section["fingerprint"]))
+                UPDATE song_sections SET audio_path = ?
+                WHERE id = ? AND audio_path = ? AND fingerprint = ? AND revision = ?
+            """, (audio_path, section["id"], section["audioPath"], section["fingerprint"], section["revision"]))
 
     def load_song(self, body):
         audio = body.get("audio")
         if not isinstance(audio, str) or not audio.strip():
             raise ValueError("Choose a soundtrack or enter its full local path.")
         request = {"audio": audio.strip()}
+        section = None
         if "draftRevision" in body:
-            revision, draft = self._read_draft()
-            expect_revision(body["draftRevision"], revision)
-            if draft is None:
-                raise ValueError("There is no saved draft to verify.")
+            with self._connect() as conn, conn:
+                conn.execute("BEGIN")
+                revision, draft = read_draft(conn, self.data_dir.parent)
+                expect_revision(body["draftRevision"], revision)
+                if draft is None:
+                    raise ValueError("There is no saved draft to verify.")
+                if (association := draft["section"]) is not None:
+                    record = self._section_record(conn, association["id"], include_archived=True)
+                    if record is not None and record["revision"] == association["revision"]:
+                        section = record
             request["expectedFingerprint"] = draft["audioFingerprint"]
             request["draftRecording"] = True
         elif body.get("sectionId") is not None:
             section = self._section(body["sectionId"])
             _check_section_revision(body.get("sectionRevision"), section["revision"])
             request["expectedFingerprint"] = section["fingerprint"]
+        if section is not None:
+            request["section"] = {key: section[key] for key in ("id", "revision", "audioPath", "fingerprint")}
         return self._enqueue("song", request)
 
     def analyze(self, body):
@@ -1599,6 +1764,8 @@ class AppSession:
                     job.output = media_path
                     if job.operation == "song":
                         job.sources = result.pop("sources", None)
+                        if (section := job.request.get("section")) is not None and job.sources is not None:
+                            self._relink_section(section, job.sources)
                     # The active session, rather than the completed worker, now owns this stage.
                     staging = None
                 elif staging is not None:
@@ -1623,7 +1790,7 @@ class AppSession:
                     job.sources = result.pop("sources")
                     result["footage"] = self._footage_thumbnails(result["footage"], job.sources)
                     if (section := job.request.get("section")) is not None:
-                        self._relink_section(section, job.sources["audio"])
+                        self._relink_section(section, job.sources)
                 job.result = result
                 job.status, job.stage = "done", "Complete"
                 if (full_clip_key is not None and result["sourceStart"] == 0
@@ -1766,6 +1933,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, session.draft())
             except (ValueError, OSError, sqlite3.Error):
                 self._json(500, {"error": "The saved draft could not be opened. Keep the data folder to recover your edit."})
+        elif path == "/api/lyric-groups":
+            try:
+                self._json(200, session.lyric_groups())
+            except (ValueError, OSError, sqlite3.Error):
+                self._json(500, {"error": "The saved lyric groups could not be opened."})
         elif path == "/api/versions":
             try:
                 self._json(200, session.versions())
@@ -1836,12 +2008,14 @@ class _Handler(BaseHTTPRequestHandler):
                    "/api/model/setup": (session.setup_model, 202),
                    "/api/analyze": (session.analyze, 202), "/api/render": (session.render, 202),
                    "/api/draft": (session.save_draft, 200), "/api/draft/resume": (session.resume_draft, 202),
+                   "/api/lyric-groups": (session.save_lyric_group, 200),
                    "/api/versions/prepare": (session.prepare_version, 202),
                    "/api/versions/create": (session.create_version, 200), "/api/versions/open": (session.open_version, 200),
                    "/api/versions/rename": (session.rename_version, 200),
                    "/api/batch-draft": (session.save_batch_draft, 200),
                    "/api/batch-draft/resume": (session.resume_batch_draft, 202),
                    "/api/templates": (session.save_template, 200), "/api/sections": (session.save_section, 200),
+                   "/api/sections/activate": (session.activate_section, 200),
                    "/api/sections/delete": (session.delete_section, 200),
                    "/api/sections/rename": (session.rename_section, 200)}
         entry = actions.get(urlsplit(self.path).path)

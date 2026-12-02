@@ -2,7 +2,10 @@ import { createFootagePreview } from "./footage-preview.js";
 import { clipFPS } from "./clip-edits.js";
 
 const stillTolerance = .004;
-const playbackTolerance = .14;
+const frameDuration = 1 / clipFPS;
+const playbackSeekTolerance = 2 * frameDuration;
+const playbackCorrectionLimit = .08;
+const edgeTolerance = 2e-6;
 const previewWindowStep = 8;
 
 function sameCut(first, second) {
@@ -18,15 +21,16 @@ function validCut(cut) {
 }
 
 function cutAt(cuts, time) {
+  const edgeTime = time + edgeTolerance;
   let first = 0;
   let last = cuts.length;
   while (first < last) {
     const index = (first + last) >> 1;
-    if (cuts[index].start <= time) first = index + 1;
+    if (cuts[index].start <= edgeTime) first = index + 1;
     else last = index;
   }
   const index = first - 1;
-  return index >= 0 && time < cuts[index].end ? index : -1;
+  return index >= 0 && edgeTime < cuts[index].end ? index : -1;
 }
 
 function sourcePosition(seconds, duration) {
@@ -41,6 +45,8 @@ function covers(entry, seconds) {
 
 export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
   const footage = createFootagePreview(mount);
+  const canvas = document.createElement("canvas");
+  canvas.className = "clip-preview-canvas";
   const slots = Array.from({ length: 2 }, () => {
     const video = document.createElement("video");
     video.className = "clip-preview-video";
@@ -60,6 +66,10 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
   let playing = false;
   let playbackRate = 1;
   let visible = null;
+  let presented = null;
+  let context;
+  let projectLook;
+  let displayedLook;
   let active = null;
   let preparing = 0;
   let status = "";
@@ -77,11 +87,38 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     if (slot.video.playbackRate !== 1) slot.video.playbackRate = 1;
   }
 
+  function updateLook() {
+    const look = visible?.cut?.footageLook ?? projectLook;
+    if (look === displayedLook) return;
+    displayedLook = look;
+    footage.set(look);
+  }
+
   function show(slot) {
     if (visible === slot) return;
-    for (const candidate of slots) candidate.video.hidden = candidate !== slot;
+    if (!slot) presented = null;
     mount.hidden = !slot;
     visible = slot;
+    updateLook();
+  }
+
+  function paint(slot) {
+    const { video, cut, url } = slot;
+    const { videoWidth, videoHeight } = video;
+    if (video.seeking || video.readyState < 2 || !videoWidth || !videoHeight) return false;
+    // Decode on source time; sample the displayed picture on the project's frame grid.
+    const clock = playing ? Math.floor((time + edgeTolerance) * clipFPS) : time;
+    if (presented?.slot === slot && presented.cut === cut && presented.url === url &&
+        presented.playing === playing && presented.clock === clock) return true;
+
+    if (canvas.width !== videoWidth) canvas.width = videoWidth;
+    if (canvas.height !== videoHeight) canvas.height = videoHeight;
+    context ??= canvas.getContext("2d", { alpha: false });
+    context.drawImage(video, 0, 0);
+    // The Batch Review card captures its own lyric canvas when its player is constructed.
+    if (!canvas.parentNode) footage.picture.append(canvas);
+    presented = { slot, cut, url, playing, clock };
+    return true;
   }
 
   function prepareProxy(file, seconds, previous = null) {
@@ -219,14 +256,17 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     const precise = !running || !slot.positioned || video.paused;
     // The master clock can cross a cut between display frames. Reuse the primed picture at the cut.
     const primedIncoming = running && slot.positioned && video.paused && slot !== visible && !slot.blocked;
-    const tolerance = primedIncoming ? 1 / clipFPS : precise ? stillTolerance : playbackTolerance;
+    const tolerance = primedIncoming ? frameDuration : !running ? edgeTolerance
+      : precise ? stillTolerance : playbackSeekTolerance;
     if (!video.seeking && Math.abs(drift) > tolerance) {
       if (visible !== slot) slot.positioned = false;
       video.currentTime = target;
     }
     if (!video.seeking && video.readyState >= 2) slot.positioned = true;
     if (running && slot.positioned && !video.seeking) {
-      video.playbackRate = playbackRate * Math.min(1.08, Math.max(.92, 1 + drift * .6));
+      // Nudge the decoder toward the song clock within one frame, without seeking for normal jitter.
+      const correction = Math.min(1, Math.max(0, (Math.abs(drift) - stillTolerance) / (frameDuration - stillTolerance)));
+      video.playbackRate = playbackRate * (1 + Math.sign(drift) * playbackCorrectionLimit * correction);
       play(slot);
     }
     return null;
@@ -243,13 +283,14 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     }
 
     const cut = cuts[index];
-    const sourceTime = cut.source_start + time - cut.start;
+    // currentTime can round just below a cut. An incoming shot still starts at its own source in.
+    const sourceTime = cut.source_start + Math.max(0, time - cut.start);
     active = slots.find((slot) => slot.cut === cut && (slot !== visible || covers(slot.entry, sourceTime))) ||
       slots.find((slot) => slot !== visible);
     const alternate = slots.find((slot) => slot !== active);
     assign(active, cut);
     const error = synchronize(active, sourceTime, playing);
-    const ready = active.positioned && !error;
+    const ready = active.positioned && !error && paint(active);
     if (ready) show(active);
     else if (visible === active && error) show(null);
     else if (visible && visible !== active) pause(visible);
@@ -278,6 +319,7 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     active = null;
     preparing = 0;
     proxies.clear();
+    presented = null;
     show(null);
     for (const slot of slots) {
       assign(slot, null);
@@ -294,12 +336,26 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     if (analysisId !== nextAnalysis) reset(nextAnalysis);
     cuts = (Array.isArray(nextCuts) ? nextCuts : []).filter(validCut)
       .sort((first, second) => first.start - second.start)
-      .map((cut, index) => sameCut(cuts[index], cut) ? cuts[index] : { ...cut });
-    for (const { video } of slots) video.style.objectFit = framing === "fit" ? "contain" : "cover";
+      .map((cut, index) => {
+        const current = cuts[index];
+        if (!sameCut(current, cut)) return { ...cut };
+        // A look edit keeps the decoded picture and its pending seek.
+        current.footageLook = cut.footageLook;
+        return current;
+      });
+    canvas.style.objectFit = framing === "fit" ? "contain" : "cover";
+    updateLook();
+  }
+
+  function setLook(look) {
+    projectLook = look;
+    updateLook();
   }
 
   function render(seconds, running, rate = 1) {
-    time = Number.isFinite(seconds) ? seconds : null;
+    const nextTime = Number.isFinite(seconds) ? seconds : null;
+    if (nextTime !== null && time !== null && nextTime < time - edgeTolerance) presented = null;
+    time = nextTime;
     footage.render(time);
     playbackRate = rate;
     if (playing && !running) {
@@ -321,5 +377,5 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
       video.addEventListener(event, reconcile);
     }
   }
-  return { set, setLook: footage.set, render, clear };
+  return { set, setLook, render, clear };
 }

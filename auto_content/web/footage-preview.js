@@ -36,6 +36,15 @@ function layer(className) {
   return element;
 }
 
+function tonalTable(highlights, shadows) {
+  return Array.from({ length: 256 }, (_, index) => {
+    const input = index / 255;
+    const inverse = 1 - input;
+    const result = input + .85 * (highlights * input * input * inverse + shadows * input * inverse * inverse);
+    return Math.max(0, Math.min(1, result)).toFixed(6);
+  }).join(" ");
+}
+
 export function createFootagePreview(mount) {
   const picture = layer("clip-footage-picture");
   picture.hidden = false;
@@ -48,6 +57,10 @@ export function createFootagePreview(mount) {
   const tone = svgElement("feComponentTransfer");
   const channels = ["R", "G", "B"].map((channel) => svgElement(`feFunc${channel}`, { type: "linear" }));
   tone.append(...channels);
+  const curve = svgElement("feComponentTransfer");
+  const curveChannels = ["R", "G", "B"].map((channel) => svgElement("feFunc" + channel, { type: "table" }));
+  curve.append(...curveChannels);
+  const sharpen = svgElement("feConvolveMatrix", { order: 3, divisor: 1, edgeMode: "duplicate", preserveAlpha: "true" });
   const softening = svgElement("feGaussianBlur", { edgeMode: "duplicate" });
   definitions.append(filter);
   mount.append(definitions, picture, vignette, grain);
@@ -83,19 +96,34 @@ export function createFootagePreview(mount) {
     if (!grain.hidden) placeGrain();
   }
 
-  function set({ exposure = 0, contrast = 0, saturation = 0, warmth = 0, blur = 0, grain: grainStrength = 0, vignette: vignetteAmount = 0 } = {}) {
+  function set({
+    exposure = 0, contrast = 0, saturation = 0, warmth = 0, tint = 0,
+    highlights = 0, shadows = 0, sharpness = 0, blur = 0, grain: grainStrength = 0, vignette: vignetteAmount = 0,
+  } = {}) {
     const primitives = [];
-    if (exposure || contrast || saturation || warmth) {
+    if (exposure || contrast || saturation || warmth || tint) {
       const exposureGain = 2 ** exposure;
       const contrastGain = 2 ** contrast;
       saturate.setAttribute("values", 1 + saturation);
       for (const [index, channel] of channels.entries()) {
         // Match the FFmpeg exposure and contrast transform after saturation.
         const warmthGain = 2 ** (.3 * warmth * (1 - index));
-        channel.setAttribute("slope", exposureGain * contrastGain * warmthGain);
-        channel.setAttribute("intercept", .5 * (1 - contrastGain) * warmthGain);
+        const tintGain = 2 ** (.2 * tint * (index === 1 ? -1 : 1));
+        const colorGain = warmthGain * tintGain;
+        channel.setAttribute("slope", exposureGain * contrastGain * colorGain);
+        channel.setAttribute("intercept", .5 * (1 - contrastGain) * colorGain);
       }
       primitives.push(saturate, tone);
+    }
+    if (highlights || shadows) {
+      const table = tonalTable(highlights, shadows);
+      for (const channel of curveChannels) channel.setAttribute("tableValues", table);
+      primitives.push(curve);
+    }
+    if (sharpness) {
+      const amount = sharpness / 400;
+      sharpen.setAttribute("kernelMatrix", [0, -amount, 0, -amount, 1 + 4 * amount, -amount, 0, -amount, 0].join(" "));
+      primitives.push(sharpen);
     }
     if (!(blurAmount || grainAmount) && (blur || grainStrength)) observer.observe(mount);
     if ((blurAmount || grainAmount) && !(blur || grainStrength)) observer.disconnect();

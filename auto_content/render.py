@@ -7,7 +7,7 @@ import subprocess
 import unicodedata
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
-from itertools import cycle, pairwise, permutations
+from itertools import cycle, groupby, pairwise, permutations
 from pathlib import Path
 
 from .caption_style import CaptionAppearance, font_family as normalize_font_family
@@ -509,6 +509,37 @@ def _caption_inset(box: tuple[int, int, int, int], padding: int = 5) -> int:
     return min(padding, (right - left - 1) // 2, (bottom - top - 1) // 2)
 
 
+def _caption_direction(phrase):
+    return next((
+        unicodedata.bidirectional(char) for word in phrase for char in word.text
+        if unicodedata.bidirectional(char) in {"L", "R", "AL"}
+    ), "L")
+
+
+def _caption_row_positions(row, size, left, right, y, layout, *, first, direction):
+    if direction != "L":
+        row = row[::-1]
+    remaining = max(0.0, right - left - sum(item[3] for item in row))
+    if layout == "justify":
+        gap = remaining / (len(row) - 1) if len(row) > 1 else 0.0
+        x = left + remaining / 2 if first and len(row) == 1 else left
+    else:
+        gap = size * 0.25
+        free = max(0.0, remaining - gap * (len(row) - 1))
+        x = left + (_CAPTION_LAYOUT[layout] + 1) * free / 2
+    for word, text, bearing, width in row:
+        yield word, text, x - bearing, y
+        x += width + gap
+
+
+def _caption_baseline(top, bottom, size, vertical_ink, row_span, position):
+    scale = size / _JUSTIFY_MEASURE_SIZE
+    # Keep the full phrase's ink reserves as new words appear.
+    min_y = vertical_ink[0] * scale
+    max_y = row_span + vertical_ink[1] * scale
+    return {"top": top - min_y, "middle": (top + bottom - min_y - max_y) / 2, "bottom": bottom - max_y}[position]
+
+
 def _caption_positions(
     phrase, ink, size: float, box: tuple[int, int, int, int], position: str, vertical_ink: tuple[int, int],
     *, layout: str = "justify", line_spacing: float = DEFAULT_LINE_SPACING, padding: int = 5, mixed: bool = False,
@@ -520,30 +551,10 @@ def _caption_positions(
     top, bottom = top + inset, bottom - inset
     rows = _justified_rows(phrase, ink, size, right - left, mixed=mixed)
     pitch = size * line_spacing
-    scale = size / _JUSTIFY_MEASURE_SIZE
-    # Use the full phrase's ink reserves so descenders in newly revealed words
-    # do not move a line that still occupies the same number of rows.
-    min_y = vertical_ink[0] * scale
-    max_y = (len(rows) - 1) * pitch + vertical_ink[1] * scale
-    y = {"top": top - min_y, "middle": (top + bottom - min_y - max_y) / 2, "bottom": bottom - max_y}[position]
-    direction = next((
-        unicodedata.bidirectional(char) for word in phrase for char in word.text
-        if unicodedata.bidirectional(char) in {"L", "R", "AL"}
-    ), "L")
+    y = _caption_baseline(top, bottom, size, vertical_ink, (len(rows) - 1) * pitch, position)
+    direction = _caption_direction(phrase)
     for index, row in enumerate(rows):
-        if direction != "L":
-            row.reverse()
-        remaining = max(0.0, right - left - sum(item[3] for item in row))
-        if layout == "justify":
-            gap = remaining / (len(row) - 1) if len(row) > 1 else 0.0
-            x = left + remaining / 2 if index == 0 and len(row) == 1 else left
-        else:
-            gap = size * 0.25
-            free = max(0.0, remaining - gap * (len(row) - 1))
-            x = left + (_CAPTION_LAYOUT[layout] + 1) * free / 2
-        for word, text, bearing, width in row:
-            yield word, text, x - bearing, y
-            x += width + gap
+        yield from _caption_row_positions(row, size, left, right, y, layout, first=index == 0, direction=direction)
         y += pitch
 
 
@@ -575,13 +586,16 @@ def _fit_justified_phrase(
     left, top, right, bottom = box
     edge_pad = 2 * _caption_inset(box, padding)
     width, height = max(1, right - left - edge_pad), max(1, bottom - top - edge_pad)
-    size = min(font_size, _maximum_word_size(ink_bounds, width))
     ink_height = (vertical_ink[1] - vertical_ink[0]) / _JUSTIFY_MEASURE_SIZE
 
     def fits(size):
         rows = _justified_rows(phrase, ink, size, width, mixed=mixed)
         return ((len(rows) - 1) * line_spacing + ink_height) * size <= height
 
+    return _fit_caption_size(min(font_size, _maximum_word_size(ink_bounds, width)), fits)
+
+
+def _fit_caption_size(size, fits):
     if fits(size):
         return size
     if size >= 1 and fits(1):
@@ -690,9 +704,10 @@ def _caption_appearance_for_render(settings, width, height):
     )
 
 
-def _caption_line_spacing(settings, box):
+def _caption_line_spacing(settings, box, override=None):
     # Beyond this pitch even a one-thousandth-pixel font clears the raster.
-    return min(settings.get("lineSpacing", DEFAULT_LINE_SPACING), _caption_raster_limit(box) * 1000)
+    value = settings.get("lineSpacing", DEFAULT_LINE_SPACING) if override is None else override
+    return min(value, _caption_raster_limit(box) * 1000)
 
 
 def _styled_caption_events(phrase, next_start, settings, ink, font_size, box, appearance):
@@ -763,6 +778,7 @@ class _WordLook:
     appearance: CaptionAppearance | None
     size_ratio: float
     texture: tuple[int, int]
+    paragraph: tuple[str | None, float | None]
 
     @property
     def ink_geometry(self):
@@ -785,6 +801,9 @@ def _has_word_style_change(settings, words):
         override = word.get("styleOverride")
         if not override:
             continue
+        if "layout" in override or "lineSpacing" in override:
+            # An explicit value can start a block even when it equals the project value.
+            return True
         if any(name in override and override[name] != settings.get(name, default)
                for name, default in _ADDITIONAL_WORD_STYLE_DEFAULTS.items()):
             return True
@@ -803,7 +822,87 @@ def _read_word_look(settings, override, project_appearance, project_size, width,
         "Arial" if font == "default" else font, -1 if font == "default" else 0,
         effective["accent"], appearance, (appearance.size if appearance else 1) / project_size,
         (effective.get("textBlur", 0), effective.get("textGrain", 0)),
+        (override.get("layout"), override.get("lineSpacing")),
     )
+
+
+@dataclass(frozen=True)
+class _CaptionParagraph:
+    words: list[_CaptionWord]
+    layout: str
+    spacing: float
+
+
+def _paragraph_caption_blocks(phrase, looks, settings, box, mode):
+    def paragraph(word):
+        return looks[word.index].paragraph
+
+    if not any(paragraph(word) != (None, None) for word in phrase):
+        return None
+    groups = ((paragraph(word), [word]) for word in phrase) if mode == "single" else groupby(phrase, paragraph)
+    blocks = []
+    for (layout, spacing), run in groups:
+        words = list(run)
+        scale = max(
+            look.size_ratio * (look.appearance.stretch_y if look.appearance else 1)
+            for look in (looks[word.index] for word in words)
+        )
+        blocks.append(_CaptionParagraph(
+            words, layout or settings.get("layout", "center"), _caption_line_spacing(settings, box, spacing) * scale,
+        ))
+    return blocks
+
+
+def _visible_caption_blocks(blocks, mode, count):
+    if mode == "single":
+        return blocks[count - 1:count]
+    if mode != "reveal":
+        return blocks
+    visible = []
+    for block in blocks:
+        if count <= 0:
+            break
+        visible.append(replace(block, words=block.words[:count]) if block.layout == "justify" else block)
+        count -= len(block.words)
+    return visible
+
+
+def _caption_block_rows(blocks, ink, size, width):
+    return [(block, _justified_rows(block.words, ink, size, width, mixed=True)) for block in blocks]
+
+
+def _caption_block_row_span(wrapped):
+    # The preceding row's spacing determines each transition, including between blocks.
+    last_block, last_rows = wrapped[-1]
+    return sum(len(rows) * block.spacing for block, rows in wrapped[:-1]) + (len(last_rows) - 1) * last_block.spacing
+
+
+def _fit_caption_blocks(blocks, ink, font_size, box, ink_bounds, vertical_ink, padding, mode):
+    left, top, right, bottom = box
+    edge_pad = 2 * _caption_inset(box, padding)
+    width, height = max(1, right - left - edge_pad), max(1, bottom - top - edge_pad)
+    ink_height = (vertical_ink[1] - vertical_ink[0]) / _JUSTIFY_MEASURE_SIZE
+
+    def fits(size):
+        wrapped = _caption_block_rows(blocks, ink, size, width)
+        span = (max((len(rows) - 1) * block.spacing for block, rows in wrapped) if mode == "single"
+                else _caption_block_row_span(wrapped))
+        return (span + ink_height) * size <= height
+
+    return _fit_caption_size(min(font_size, _maximum_word_size(ink_bounds, width)), fits)
+
+
+def _caption_block_positions(blocks, ink, size, box, position, vertical_ink, padding):
+    left, top, right, bottom = box
+    inset = _caption_inset(box, padding)
+    left, right = left + inset, right - inset
+    wrapped = _caption_block_rows(blocks, ink, size, right - left)
+    y = _caption_baseline(top + inset, bottom - inset, size, vertical_ink, _caption_block_row_span(wrapped) * size, position)
+    for block, rows in wrapped:
+        direction = _caption_direction(block.words)
+        for index, row in enumerate(rows):
+            yield from _caption_row_positions(row, size, left, right, y, block.layout, first=index == 0, direction=direction)
+            y += block.spacing * size
 
 
 def _mixed_caption_events(phrase, next_start, settings, ink, font_size, box, looks, font_styles):
@@ -814,32 +913,41 @@ def _mixed_caption_events(phrase, next_start, settings, ink, font_size, box, loo
     layout = settings.get("layout", "center")
     position = settings.get("position", "bottom")
     phrase_looks = [looks[word.index] for word in phrase]
-    spacing = _caption_line_spacing(settings, box) * max(
-        look.size_ratio * (look.appearance.stretch_y if look.appearance else 1) for look in phrase_looks
-    )
     ink_bounds = [ink[word.index, text] for word in phrase for text in word.text.split()]
     vertical_ink = min(bounds[1] for bounds in ink_bounds), max(bounds[3] for bounds in ink_bounds)
     padding = max(
         _effect_inset(look.appearance, font_size * look.size_ratio, box) if look.appearance else 5
         for look in phrase_looks
     )
-    size = _fit_justified_phrase(
-        phrase, ink, font_size, box, ink_bounds, vertical_ink, spacing, mixed=True, padding=padding,
-    )
+    blocks = _paragraph_caption_blocks(phrase, looks, settings, box, mode)
+    if blocks:
+        size = _fit_caption_blocks(blocks, ink, font_size, box, ink_bounds, vertical_ink, padding, mode)
+    else:
+        spacing = _caption_line_spacing(settings, box) * max(
+            look.size_ratio * (look.appearance.stretch_y if look.appearance else 1) for look in phrase_looks
+        )
+        size = _fit_justified_phrase(
+            phrase, ink, font_size, box, ink_bounds, vertical_ink, spacing, mixed=True, padding=padding,
+        )
     clip = ",".join(str(edge) for edge in box)
     raster_limit = _caption_raster_limit(box)
     onsets = dict(zip((word.index for word in phrase), starts))
     for first, stop, count in intervals:
-        if mode == "single":
-            visible = phrase[count - 1:count]
-        elif mode == "reveal" and layout == "justify":
-            visible = phrase[:count]
+        if blocks:
+            visible_blocks = _visible_caption_blocks(blocks, mode, count)
+            glyphs = _caption_block_positions(visible_blocks, ink, size, box, position, vertical_ink, padding)
         else:
-            visible = phrase
-        for word, text, x, y in _caption_positions(
-            visible, ink, size, box, position, vertical_ink, layout=layout,
-            line_spacing=spacing, mixed=True, padding=padding,
-        ):
+            if mode == "single":
+                visible = phrase[count - 1:count]
+            elif mode == "reveal" and layout == "justify":
+                visible = phrase[:count]
+            else:
+                visible = phrase
+            glyphs = _caption_positions(
+                visible, ink, size, box, position, vertical_ink, layout=layout,
+                line_spacing=spacing, mixed=True, padding=padding,
+            )
+        for word, text, x, y in glyphs:
             onset = onsets[word.index]
             if mode == "reveal" and onset > first:
                 continue
@@ -880,12 +988,24 @@ def _mixed_subtitle_layers(words, duration, settings, width, height, *, canvas=N
         word.index: _read_word_look(settings, words[word.index].get("styleOverride", {}), base, project_size, width, height)
         for phrase in phrases for word in phrase
     }
+    native_indices = set()
+    uses_native = base is None and settings.get("layout", "center") != "justify" and settings.get("lineSpacing") is None
+    if uses_native and any(look.paragraph != (None, None) for look in looks.values()):
+        native_indices = {
+            index for index, phrase in enumerate(phrases)
+            if not _has_word_style_change(settings, (words[word.index] for word in phrase))
+        }
+    native = _subtitle_style_and_events(
+        phrases, duration, settings, width, height, canvas=canvas, canvas_origin=canvas_origin, padding=padding,
+        indices=native_indices,
+    ) if native_indices else None
     width, height = canvas or (width, height)
     samples = {
         (word.index, text): (text, looks[word.index].ink_geometry)
-        for phrase in phrases for word in phrase for text in word.text.split()
+        for index, phrase in enumerate(phrases) if index not in native_indices
+        for word in phrase for text in word.text.split()
     }
-    measured = _measure_caption_samples(samples.values())
+    measured = _measure_caption_samples(samples.values()) if samples else {}
     ink = {key: tuple(edge * looks[key[0]].size_ratio for edge in measured[sample])
            for key, sample in samples.items()}
 
@@ -899,7 +1019,14 @@ def _mixed_subtitle_layers(words, duration, settings, width, height, *, canvas=N
     # The texture filters operate on complete alpha layers. Draw each distinct pair
     # in the order it first appears without repeating caption layout or timing.
     events = {look.texture: [] for look in looks.values()}
+    if native:
+        style, lines = native
+        styles.append(style)
+        texture = settings.get("textBlur", 0), settings.get("textGrain", 0)
+        events.setdefault(texture, []).extend(lines)
     for index, phrase in enumerate(phrases):
+        if index in native_indices:
+            continue
         next_start = phrases[index + 1][0].start if index + 1 < len(phrases) else duration
         if phrase[-1].start > next_start:
             raise ValueError("A word starts after the next lyric line begins. Check its timing.")
@@ -925,10 +1052,21 @@ def _subtitle_filter(
     mode = settings["captions"]
     if mode == "off":
         return ""
-    vertical = settings["aspect"] == "9:16"
     phrases = _caption_phrases(words, duration, settings)
     if not phrases:
         return ""
+    style, lines = _subtitle_style_and_events(
+        phrases, duration, settings, width, height, canvas=canvas, canvas_origin=canvas_origin, padding=padding,
+    )
+    play_width, play_height = canvas or (width, height)
+    return _ass_filter(_ass_script(play_width, play_height, style) + lines)
+
+
+def _subtitle_style_and_events(
+    phrases, duration, settings, width, height, *, canvas=None, canvas_origin=None, padding=0, indices=None,
+):
+    mode = settings["captions"]
+    vertical = settings["aspect"] == "9:16"
     karaoke = mode == "karaoke"
     reveal = mode == "reveal"
     appearance = _caption_appearance_for_render(settings, width, height)
@@ -973,19 +1111,21 @@ def _subtitle_filter(
             anchor = (left, (right + left) // 2, right)[horizontal + 1]
             placement = rf"{{\pos({anchor},{(caption_top + caption_bottom) // 2})}}"
     available_height = caption_bottom - caption_top
-    script = _ass_script(
-        width, height,
+    style = (
         f"Style: Lyrics,{font_family},{font_size},{primary},{secondary},&H00000000,&H00000000,"
         f"{bold},0,0,0,100,100,0,0,1,4,1,{alignment},{margin_left},"
-        f"{margin_right},{vertical_margin},1",
+        f"{margin_right},{vertical_margin},1"
     )
-    ink = _measure_word_ink(phrases, font_family, bold, appearance) if positioned or reveal or appearance else {}
-    for index, phrase in enumerate(phrases):
+    selected = [(index, phrase) for index, phrase in enumerate(phrases) if indices is None or index in indices]
+    ink = (_measure_word_ink([phrase for _, phrase in selected], font_family, bold, appearance)
+           if positioned or reveal or appearance else {})
+    events = []
+    for index, phrase in selected:
         next_start = phrases[index + 1][0].start if index + 1 < len(phrases) else duration
         if phrase[-1].start > next_start:
             raise ValueError("A word starts after the next lyric line begins. Check its timing.")
         if appearance:
-            script.extend(_styled_caption_events(
+            events.extend(_styled_caption_events(
                 phrase, next_start, settings, ink, font_size, box, appearance,
             ))
             continue
@@ -1013,7 +1153,7 @@ def _subtitle_filter(
                             continue
                         if karaoke:
                             tags += r"{\1c&HFFFFFF&}"
-                    script.append(_dialogue(start, end, tags + text))
+                    events.append(_dialogue(start, end, tags + text))
             continue
         event_style = placement
         has_row_break = any(word.break_before for word in phrase[1:])
@@ -1042,8 +1182,8 @@ def _subtitle_filter(
                 separator + (pending if index == count else "") + token
                 for index, (separator, token) in enumerate(tokens)
             )
-            script.append(_dialogue(_ass_frame_time(first), _ass_frame_time(stop), event_style + text))
-    return _ass_filter(script)
+            events.append(_dialogue(_ass_frame_time(first), _ass_frame_time(stop), event_style + text))
+    return style, events
 
 
 def _texture_sigma(width, height, strength):
@@ -1204,6 +1344,8 @@ def render_video(
     gaps = []
     media_inputs = 0
     current_frame = 0
+    project_look = settings.get("footageLook", {})
+    has_clip_looks = any("footageLook" in cut for cut in cuts)
     for index, cut in enumerate(cuts):
         start_frame = _frame_count(cut["start"])
         end_frame = _frame_count(cut["end"])
@@ -1226,12 +1368,17 @@ def render_video(
         ])
         # Keep keyframe preroll long enough for a last-frame clone to seed a tail seek.
         # Dropping negative timestamps still selects the same in-point for ordinary cuts.
+        grade = ""
+        if has_clip_looks:
+            look = cut.get("footageLook", project_look)
+            # Match the limited-range black gaps even when source clips use full range.
+            grade = "," + ",".join([*footage_filters(look, width, height), "scale=iw:ih:out_range=tv"])
         filters.append(
             f"[{media_inputs}:V:0]tpad=stop_mode=clone:stop=1,trim=start_pts=0,setpts=PTS-STARTPTS,fps={FPS},"
             f"scale={width}:{height}:force_original_aspect_ratio={scale_mode}:"
             f"force_divisible_by=2:reset_sar=1,{resize},format=yuv420p,"
             f"tpad=stop_mode=clone:stop_duration={frames / FPS:.9f},"
-            f"trim=end_frame={frames}[cut{index}]"
+            f"trim=end_frame={frames}{grade}[cut{index}]"
         )
         media_inputs += 1
     if current_frame != target_frames:
@@ -1246,7 +1393,7 @@ def render_video(
     # Concat can give a one-frame cut and its successor the same timestamp.
     # Each cut already supplied its frames, so index them on the output grid.
     video_filter = f"{video_inputs}concat=n={len(cuts)}:v=1:a=0,settb=1/{FPS},setpts=N"
-    look_filters = footage_filters(settings.get("footageLook", {}), width, height) if media_inputs else []
+    look_filters = footage_filters(project_look, width, height) if media_inputs and not has_clip_looks else []
     if look_filters:
         video_filter += "," + ",".join(look_filters)
         if gaps:
