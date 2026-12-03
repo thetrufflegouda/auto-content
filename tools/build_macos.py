@@ -7,6 +7,7 @@ import os
 import platform
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 from importlib.metadata import distribution
@@ -43,6 +44,18 @@ def stage_lyric_engine(work):
                             + resampler)
     audio.write_text(source, encoding="utf-8")
     return vendor
+
+
+def normalize_bundle_permissions(app):
+    # The installer owns these files as root. Other users need to read and traverse the app.
+    for folder, _, names in os.walk(app):
+        directory = Path(folder)
+        directory.chmod(0o755)
+        for name in names:
+            entry = directory / name
+            mode = entry.lstat().st_mode
+            if stat.S_ISREG(mode):
+                entry.chmod(0o755 if mode & 0o111 else 0o644)
 
 
 def bundle(work, media, app_identity, version, runtime_materials=None):
@@ -90,12 +103,16 @@ def bundle(work, media, app_identity, version, runtime_materials=None):
         entitlements.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-unsigned-executable-memory": True}))
         signing_options = ("--options", "runtime", "--timestamp", "--entitlements", str(entitlements))
     run("codesign", "--force", *signing_options, "--sign", app_identity, str(app))
+    normalize_bundle_permissions(app)
+    # productbuild uses the generated dist directory as the archive root.
+    app.parent.chmod(0o755)
     run("codesign", "--verify", "--deep", "--strict", str(app))
     return app
 
 
 def notarized_package(app, candidate, installer_identity, profile, keychain):
-    run("productbuild", "--sign", installer_identity, "--component", str(app), "/Applications", str(candidate))
+    run("productbuild", "--sign", installer_identity, "--component", str(app), "/Applications", str(candidate),
+        umask=0o022)
     run("pkgutil", "--check-signature", str(candidate))
     notary = ["xcrun", "notarytool", "submit", str(candidate), "--keychain-profile", profile, "--wait",
               "--output-format", "json"]
