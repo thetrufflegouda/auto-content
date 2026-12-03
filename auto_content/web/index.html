@@ -91,7 +91,13 @@
               </div>
             </div>
             <p class="preview-note preview-status" id="preview-note" role="status" hidden></p>
+            <button type="button" id="preview-enlarge" aria-label="Enlarge preview" title="Enlarge preview"
+              aria-haspopup="dialog" aria-controls="preview-enlarged"></button>
           </div>
+          <dialog id="preview-enlarged" aria-label="Enlarged preview">
+            <div class="enlarged-preview-stage" id="enlarged-preview-stage"></div>
+            <button type="button" id="preview-close" aria-label="Close enlarged preview" title="Close preview" autofocus>×</button>
+          </dialog>
         </div>
         <div class="preview-footer">
           <p class="preview-note preview-guide-note" id="guide-instagram-note" title="The iPhone viewport fills the height. The export includes the shaded sides." hidden>9:16 export · iPhone crop</p>

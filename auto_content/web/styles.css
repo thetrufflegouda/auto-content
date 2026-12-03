@@ -208,8 +208,22 @@ button:disabled { opacity: .58; cursor: default; }
 .section-head { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 10px 16px; }
 .preview { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 8px; min-height: 0; }
 .preview-toolbar, .preview-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
-.preview-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.preview-tools button { min-height: 34px; padding: 4px 11px; font-size: 13px; }
+.preview-tools {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 3px;
+  overflow: auto hidden;
+  overscroll-behavior-inline: contain;
+  scrollbar-color: var(--control-border) var(--panel);
+  scrollbar-width: thin;
+}
+.preview-tools > * { flex: none; }
+.preview-tools button { min-height: 34px; padding: 4px 5px; font-size: 12px; }
+.preview-tools .segmented-control { font-size: 12px; }
+.preview-tools .segmented-control label { padding-inline: 4px; }
 .preview-tools button[aria-pressed="true"] { border-color: var(--accent-text); color: var(--accent-text); }
 .preview-footer:not(:has(> :not([hidden]))) { display: none; }
 .preview-guide-note { margin-inline-start: auto; }
@@ -639,6 +653,47 @@ button:disabled { opacity: .58; cursor: default; }
 }
 dialog { width: min(440px, calc(100vw - 28px)); padding: 23px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
 dialog::backdrop { background: color-mix(in srgb, var(--page) 76%, transparent); }
+#preview-enlarge {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+}
+#preview-enlarge:enabled { cursor: zoom-in; }
+#preview-enlarge:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -3px; }
+.preview-frame.box-editing #preview-enlarge, #preview-enlarged #preview-enlarge { display: none; }
+#preview-enlarged {
+  position: fixed;
+  inset: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+}
+#preview-enlarged[open] { display: grid; }
+#preview-enlarged::backdrop { background: rgb(0 0 0 / 80%); }
+.enlarged-preview-stage { display: grid; place-items: center; min-height: 0; min-width: 0; container-type: size; }
+#preview-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  font-size: 22px;
+  line-height: 1;
+}
 #skin-dialog { width: min(330px, calc(100vw - 28px)); }
 .skin-options { display: grid; gap: 6px; margin-top: 12px; }
 .skin-options button { display: flex; align-items: center; gap: 9px; text-align: left; }
@@ -664,8 +719,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--page) 76%, transparent);
     grid-template-columns: auto minmax(0, 1fr);
   }
   .preview:has(.preview-frame.vertical) {
-    /* Keep the portrait controls together when space allows, with room for the inspector. */
-    width: min(max(380px, 56.25cqh), 52cqw);
+    /* Reserve room for the box editing buttons while keeping space for the inspector. */
+    width: min(max(446px, 56.25cqh), 53cqw);
   }
   .preview:has(.preview-frame.vertical) #preview-title {
     position: absolute;
@@ -675,10 +730,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--page) 76%, transparent);
     white-space: nowrap;
     clip-path: inset(50%);
   }
-  .preview:has(.preview-frame.vertical) :is(.preview-toolbar, .preview-tools) { justify-content: center; }
-  .preview:has(.preview-frame.vertical) .preview-tools { gap: 4px; }
-  .preview:has(.preview-frame.vertical) .preview-tools button { padding-inline: 7px; }
-  .preview:has(.preview-frame.vertical) #guide-setting label { padding-inline: 6px; }
+  .preview:has(.preview-frame.vertical) .preview-toolbar { justify-content: center; }
   .preview:has(.preview-frame.vertical) .preview-stage { background: transparent; border: 0; }
 }
 @media (max-width: 1260px) {
@@ -700,7 +752,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--page) 76%, transparent);
   #draft-status:not(.error) { display: none; }
   .app-notices { grid-column: 1 / -1; grid-row: 2; }
   .app-notices:not(:has(> :not([hidden]))) { display: none; }
-  .editor-shell { grid-template-rows: auto auto auto; align-content: start; overflow-y: auto; overscroll-behavior: contain; }
+  .editor-shell { grid-template-rows: max-content max-content max-content; align-content: start; overflow-y: auto; overscroll-behavior: contain; }
   .editor-workspace { display: flex; flex-direction: column; }
   .preview { flex: none; min-height: 268px; }
   .inspector { flex: none; min-height: 145px; }
@@ -715,8 +767,6 @@ dialog::backdrop { background: color-mix(in srgb, var(--page) 76%, transparent);
   .app-bar { min-height: 41px; }
   .brand { font-size: 17px; gap: 8px; }
   .engine { font-size: 11px; }
-  #guide-setting { font-size: 12px; }
-  #guide-setting label { padding-inline: 5px; }
   .path-row { gap: 4px; }
   .path-row > button { padding-inline: 6px; }
 }

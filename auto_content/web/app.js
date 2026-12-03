@@ -184,6 +184,7 @@ const manualLyricPlacement = createManualLyricPlacement({
   onRecordingChange: (recording) => {
     timingReview.update();
     $("audition-look").disabled = recording || state.busy || $("captions").value === "off";
+    $("preview-enlarge").disabled = recording;
   },
   onError: (error) => message(timelineNotice, error.message, true),
 });
@@ -2335,6 +2336,33 @@ for (const tab of styleTabs) {
   });
 }
 $("guide-setting").addEventListener("change", updatePreviewFrame);
+const previewTools = document.querySelector(".preview-tools");
+previewTools.addEventListener("focusin", ({ target }) => {
+  if (previewTools.scrollWidth <= previewTools.clientWidth) return;
+  const control = target.type === "radio" ? target.nextElementSibling : target;
+  const viewport = previewTools.getBoundingClientRect();
+  const bounds = control.getBoundingClientRect();
+  if (bounds.left < viewport.left) previewTools.scrollLeft += bounds.left - viewport.left;
+  if (bounds.right > viewport.right) previewTools.scrollLeft += bounds.right - viewport.right;
+});
+const previewFrame = $("preview-frame");
+const previewHome = previewFrame.parentElement;
+const previewEnlarged = $("preview-enlarged");
+const previewEnlarge = $("preview-enlarge");
+const enlargedPreviewStage = $("enlarged-preview-stage");
+previewEnlarge.addEventListener("click", () => {
+  if (lyricBox.visible() || document.querySelector("dialog[open]")) return;
+  previewEnlarged.showModal();
+  enlargedPreviewStage.append(previewFrame);
+});
+$("preview-close").addEventListener("click", () => previewEnlarged.close());
+previewEnlarged.addEventListener("click", (event) => {
+  if (event.target === previewEnlarged || event.target === enlargedPreviewStage) previewEnlarged.close();
+});
+previewEnlarged.addEventListener("close", () => {
+  previewHome.prepend(previewFrame);
+  previewEnlarge.focus({ preventScroll: true });
+});
 const skinDialog = $("skin-dialog");
 const skinOptions = [...skinDialog.querySelectorAll("[data-choose-skin]")];
 function setSkin(skin) {

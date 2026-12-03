@@ -666,7 +666,7 @@ def main(argv=None):
             if args.headless and args.project is not None:
                 session.open_project_file(args.project, session.draft()["revision"])
             stage = "local connection"
-            server = LocalServer(session, args.port)
+            server = LocalServer(session, args.port, cocoa_bridge=_MACOS and not args.headless)
             cleanup.callback(server.server_close)
             server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             cleanup.callback(_stop_server, server, server_thread)

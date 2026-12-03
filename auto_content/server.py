@@ -1904,9 +1904,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                         "img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; "
-                         "base-uri 'none'; frame-ancestors 'none'")
+        policy = ("default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                  "img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; "
+                  "base-uri 'none'; frame-ancestors 'none'")
+        if self.server.cocoa_bridge and kind.startswith("text/html"):
+            # pywebview 6.2.1 creates its native API with Function and evaluates DOM calls with eval.
+            policy += "; script-src 'self' 'unsafe-eval'"
+        self.send_header("Content-Security-Policy", policy)
         for name, value in extra.items():
             self.send_header(name.replace("_", "-"), str(value))
         self.end_headers()
@@ -2095,9 +2099,10 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class LocalServer(ThreadingHTTPServer):
-    def __init__(self, session, port=0):
+    def __init__(self, session, port=0, *, cocoa_bridge=False):
         super().__init__(("127.0.0.1", port), _Handler)
         self.session = session
+        self.cocoa_bridge = cocoa_bridge
         host, actual_port = self.server_address
         self.address = f"{host}:{actual_port}"
         self.origin = f"http://{self.address}"
