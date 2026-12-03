@@ -208,9 +208,10 @@ const versions = createTimelineVersions({
   api, runJob, saveEdit: () => draftClient.flush(),
   saveDraft: async () => await window.flushAutoContentDraft() ? draftClient.revision() : null,
   activate: activateVersion, setBusy,
-  renamed: (revision) => {
+  markChanged: (revision) => {
     if (revision > 0) window.sessionStorage.setItem(versionsChangedKey, "true");
   },
+  confirmDelete: confirmEditorAction,
   readySong: () => songSource.range()?.placed ? songSource.current() : null,
   pause: pauseMedia, message,
 });

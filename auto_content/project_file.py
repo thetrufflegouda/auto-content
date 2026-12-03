@@ -241,6 +241,11 @@ def _version_snapshots(raw_draft, versions, decode, bundles, *, require_sections
 
     active = snapshot(raw_draft)
     checked_versions = map_version_drafts(versions, snapshot)
+    retained_ids = set(versions.get("retainedSections", []))
+    retained = {key for key in sections if key[0] in retained_ids}
+    if {key[0] for key in retained} != retained_ids or len(retained) != len(retained_ids):
+        raise ValueError("Every retained song section must have one saved revision in this project.")
+    attached.update(retained)
     if sections.keys() != attached:
         if require_sections:
             raise ValueError("An embedded song section is not used by any timeline in this project.")
@@ -443,14 +448,15 @@ def save_project(path: Path, draft: dict, project_batch=None, *, project_version
         raise ValueError("Save the batch with its song section in the project.")
     versions = version_fields(project_versions) if project_versions is not None else None
     groups = lyric_group_fields(lyric_groups) if lyric_groups is not None else []
-    if groups or sections or (versions and (versions["inactive"] or versions.get("names") or versions.get("sectionDrafts"))):
+    if groups or sections or (versions and (versions["active"] != 1 or versions["inactive"] or versions.get("names")
+                                            or versions.get("sectionDrafts") or versions.get("retainedSections"))):
         versions = versions or {"active": 1, "inactive": []}
         snapshot, versions = _version_snapshots(
             draft, versions, _local_reference, sections or ([batch] if batch else []),
-            require_sections=bool(sections or versions.get("sectionDrafts")),
+            require_sections=bool(sections or versions.get("sectionDrafts") or versions.get("retainedSections")),
         )
         version = _SECTION_VERSION if sections else _TIMELINE_VERSION
-        if groups or versions.get("sectionDrafts"):
+        if groups or versions.get("sectionDrafts") or versions.get("retainedSections"):
             version = _PROJECT_EDITOR_VERSION
         document = {
             "format": _FORMAT, "version": version,

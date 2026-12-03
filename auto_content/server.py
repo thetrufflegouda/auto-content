@@ -572,6 +572,15 @@ class AppSession:
                     continue
                 archived = section.pop("archived")
                 project_sections[key] = {"section": section, "draft": board, "archived": archived}
+            for identifier in versions.get("retainedSections", []):
+                section = self._section_record(conn, identifier, include_archived=True)
+                if section is None:
+                    raise DraftConflict("A shared song section is missing from this project.")
+                key = (identifier, section["revision"])
+                if key not in project_sections:
+                    _, board = read_batch_snapshot(conn, root, *key)
+                    archived = section.pop("archived")
+                    project_sections[key] = {"section": section, "draft": board, "archived": archived}
         save_project(path, draft, project_versions=versions, project_sections=list(project_sections.values()),
                      lyric_groups=lyric_groups)
 
@@ -609,6 +618,9 @@ class AppSession:
             for bundle in project_sections:
                 source = bundle["section"]
                 restored_sections[source["id"], source["revision"]] = self._restore_project_section(conn, root, bundle)
+            if versions.get("retainedSections"):
+                restored_ids = {identifier: association["id"] for (identifier, _), association in restored_sections.items()}
+                versions["retainedSections"] = [restored_ids[identifier] for identifier in versions["retainedSections"]]
             for snapshot in snapshots:
                 association = snapshot["section"]
                 if association is not None:
@@ -895,6 +907,38 @@ class AppSession:
                 names[str(number)] = name
             store_versions(conn, root, versions)
         return {"number": number, "name": name}
+
+    def delete_version(self, body):
+        number = body.get("version")
+        if type(number) is not int or number < 1:
+            raise ValueError("Choose a draft number to delete.")
+        root = self.data_dir.parent
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            revision, draft = read_draft(conn, root)
+            expect_revision(body.get("revision"), revision)
+            versions = read_versions(conn, root)
+            if number == versions["active"]:
+                raise ValueError("Open another draft before deleting the current draft.")
+            removed = [row["draft"] for row in versions["inactive"] if row["number"] == number]
+            if draft is None or not removed:
+                raise ValueError("That draft is unavailable.")
+            parked = versions.get("sectionDrafts", [])
+            removed.extend(row["draft"] for row in parked if row["number"] == number)
+            versions["inactive"] = [row for row in versions["inactive"] if row["number"] != number]
+            versions["sectionDrafts"] = [row for row in parked if row["number"] != number]
+            versions.get("names", {}).pop(str(number), None)
+            retained = dict.fromkeys(versions.get("retainedSections", []))
+            for snapshot in removed:
+                association = snapshot["section"]
+                if association is not None and conn.execute(
+                    "SELECT 1 FROM song_sections WHERE id = ? AND revision = ?",
+                    (association["id"], association["revision"]),
+                ).fetchone():
+                    retained[association["id"]] = None
+            versions["retainedSections"] = list(retained)
+            store_versions(conn, root, versions)
+        return {"active": versions["active"], "revision": revision}
 
     def _activate_version(self, revision, *, number=None, new_draft=None):
         root = self.data_dir.parent
@@ -2012,6 +2056,7 @@ class _Handler(BaseHTTPRequestHandler):
                    "/api/versions/prepare": (session.prepare_version, 202),
                    "/api/versions/create": (session.create_version, 200), "/api/versions/open": (session.open_version, 200),
                    "/api/versions/rename": (session.rename_version, 200),
+                   "/api/versions/delete": (session.delete_version, 200),
                    "/api/batch-draft": (session.save_batch_draft, 200),
                    "/api/batch-draft/resume": (session.resume_batch_draft, 202),
                    "/api/templates": (session.save_template, 200), "/api/sections": (session.save_section, 200),

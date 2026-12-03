@@ -1,5 +1,5 @@
-export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activate, renamed = () => {},
-  setBusy, readySong, pause, message }) {
+export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activate,
+  markChanged = () => {}, confirmDelete, setBusy, readySong, pause, message }) {
   const $ = (id) => document.getElementById(id);
   const panel = $("versions-panel");
   const list = $("versions-list");
@@ -66,7 +66,7 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
       if (revision === null) throw new Error("Save the current draft before renaming a version.");
       const result = await api("/api/versions/rename", { revision, version: number, name });
       catalog.versions.find((draft) => draft.number === result.number).name = result.name;
-      renamed(revision);
+      markChanged(revision);
       message(notice, "");
     } catch (error) {
       message(notice, error.message, true);
@@ -75,6 +75,34 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
       setBusy(false);
       draw();
       if (panel.open) list.querySelector(`[data-draft-title="${number}"]`)?.focus();
+    }
+  }
+
+  async function deleteDraft(number, label) {
+    const opened = catalog;
+    if (working || !panel.open || !opened || number === opened.active) return;
+    if (!await confirmDelete(`Delete “${label}” from this project’s drafts?`, "Delete draft")) return;
+    if (!panel.open || working || catalog !== opened) return;
+
+    working = true;
+    setBusy(true);
+    draw();
+    message(notice, "Deleting draft…");
+    try {
+      const revision = await saveDraft();
+      if (revision === null) throw new Error("Save the current draft before deleting a version.");
+      const result = await api("/api/versions/delete", { revision, version: number });
+      catalog = { active: result.active, versions: opened.versions.filter((draft) => draft.number !== number) };
+      markChanged(result.revision);
+      message(notice, "Deleted " + label + ".");
+    } catch (error) {
+      message(notice, error.message, true);
+    } finally {
+      working = false;
+      setBusy(false);
+      draw();
+      if (panel.open) (list.querySelector(`[data-draft-delete="${number}"]`) ??
+        list.querySelector(`[data-draft-title="${catalog.active}"]`) ?? add).focus();
     }
   }
 
@@ -218,9 +246,16 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
         active.textContent = "Current";
         heading.append(active);
       } else {
+        const label = name ?? "Draft " + number;
+        const actions = document.createElement("div");
+        actions.className = "version-source-actions";
         const open = button("Open", () => void openDraft(number));
-        open.setAttribute("aria-label", "Open " + (name ?? "Draft " + number));
-        heading.append(open);
+        const remove = button("Delete", () => void deleteDraft(number, label));
+        open.setAttribute("aria-label", "Open " + label);
+        remove.setAttribute("aria-label", "Delete " + label);
+        remove.dataset.draftDelete = String(number);
+        actions.append(open, remove);
+        heading.append(actions);
       }
       if (footage.length) item.append(footageStrip(footage));
       cards.push(item);

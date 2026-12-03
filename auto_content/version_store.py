@@ -47,8 +47,6 @@ def version_fields(value):
             raise ValueError("Each timeline version needs its own number and editor snapshot.")
         numbers.add(number)
         snapshots.append({"number": number, "draft": draft})
-    if 1 not in numbers:
-        raise ValueError("The timeline versions must include Version 1.")
     names = value.get("names", {})
     if not isinstance(names, dict) or not names.keys() <= set(map(str, numbers)):
         raise ValueError("Each draft name must belong to a saved timeline version.")
@@ -70,9 +68,15 @@ def version_fields(value):
         if key in parked:
             raise ValueError("Each version must have only one working timeline per song section.")
         parked[key] = {"number": number, "draft": draft}
+    retained = value.get("retainedSections", [])
+    if (not isinstance(retained, list) or any(not isinstance(identifier, str) or not identifier.strip()
+                                             or "\x00" in identifier for identifier in retained)
+            or len(set(retained)) != len(retained)):
+        raise ValueError("Send a list of distinct saved sections retained by the project.")
     return {"active": active, "inactive": sorted(snapshots, key=lambda entry: entry["number"]),
             **({"names": named} if named else {}),
-            **({"sectionDrafts": list(parked.values())} if parked else {})}
+            **({"sectionDrafts": list(parked.values())} if parked else {}),
+            **({"retainedSections": retained} if retained else {})}
 
 
 def map_version_drafts(versions, transform):
