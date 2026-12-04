@@ -1,6 +1,29 @@
 # Auto Content
 
-## Install and open
+Auto Content is a local video editor for Windows and macOS. Cut footage to music, time and style lyrics on a waveform, and export multiple versions of an edit.
+
+[Download](#download-and-install) · [Screenshots](#screenshots) · [Features](#features) · [Quick start](#make-a-lyric-video)
+
+## Screenshots
+
+### Editor
+
+![Auto Content in the default Paper skin with a vertical lyric preview, style controls, waveform, clip track, and timed lyrics](media/screenshots/editor-paper.png)
+
+### Skins
+
+![The same Auto Content edit in Paper, Console, Original, Olive & Coral, Charcoal Blue, and Graphite](media/screenshots/skins.png)
+
+## Features
+
+- Make music-aware cuts and refine them on the full-song waveform.
+- Generate lyrics locally or time your own. Style individual words and review them live.
+- Reuse song sections, styling, and timed lyrics across versions.
+- Export one MP4 or select several edits in Batch Export. MP4 lyrics use the live preview’s styling.
+
+## Download and install
+
+Choose a build from the [latest release](https://github.com/thetrufflegouda/auto-content/releases/latest).
 
 ### Windows x64
 
