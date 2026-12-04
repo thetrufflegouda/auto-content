@@ -4,11 +4,12 @@ const minimumSpan = 1 / clipFPS;
 const tolerance = 1e-7;
 
 export function createManualLyricPlacement({
-  getRange, getTime, getBeats = () => [], play, pause, setDrawMode, insert,
+  getRange, getTime, getInputTime = getTime, getBeats = () => [], play, pause, setDrawMode, insert,
   onError = () => {}, onRecordingChange = () => {}, onRecordMarkers = () => {},
 }) {
   const source = document.getElementById("lyrics-text");
   const draw = document.getElementById("draw-lyric-lines");
+  const recordStart = document.getElementById("record-lyric-start");
   const record = document.getElementById("record-lyric-placement");
   const mark = document.getElementById("mark-lyric-word");
   const done = document.getElementById("done-lyric-placement");
@@ -37,6 +38,7 @@ export function createManualLyricPlacement({
     const recording = isRecording();
     const available = canPlace && !placement && Boolean(source.value.trim());
     draw.disabled = record.disabled = !available;
+    recordStart.disabled = !canPlace || Boolean(placement);
     draw.setAttribute("aria-pressed", String(drawing));
     record.setAttribute("aria-pressed", String(recording));
     source.readOnly = Boolean(placement);
@@ -45,10 +47,14 @@ export function createManualLyricPlacement({
     done.hidden = !recording;
     done.disabled = !recording || !canFinishRecording(placement);
     stop.hidden = !placement;
+    renderCue(time);
+  }
+
+  function renderCue(time) {
     let cue = "";
     if (placement) {
       const next = placement.index;
-      if (drawing) {
+      if (placement.mode === "draw") {
         cue = "Draw line " + (next + 1) + " of " + placement.lines.length + " · " + placement.lines[next];
       } else {
         const remaining = Math.ceil(placement.start - time - tolerance);
@@ -109,10 +115,16 @@ export function createManualLyricPlacement({
     const range = getRange();
     const pasted = lines();
     if (!range?.placed || !pasted.length) return;
-    const take = { mode, lines: pasted, start: range.start, end: range.end, index: 0 };
+    const fromPlayhead = mode === "record" && recordStart.value === "playhead";
+    const startTime = fromPlayhead ? getTime() : range.start;
+    if (fromPlayhead && (!Number.isFinite(startTime) || startTime < range.start || startTime >= range.end)) {
+      fail(new Error("Move the playhead to In or later, before Out, to start recording there."));
+      return;
+    }
+    const take = { mode, lines: pasted, rangeStart: range.start, start: startTime, end: range.end, index: 0 };
     if (mode === "record") Object.assign(take, {
       words: pasted.flatMap((line) => line.split(/\s+/u)),
-      marks: [], pending: null, preRoll: Math.max(0, range.start - 3), starting: true,
+      marks: [], pending: null, preRoll: Math.max(0, startTime - 3), starting: true,
     });
     placement = take;
     showFeedback("");
@@ -140,7 +152,7 @@ export function createManualLyricPlacement({
   function currentPlacement() {
     if (!placement) return null;
     const range = getRange();
-    if (range?.placed && range.start === placement.start && range.end === placement.end) return placement;
+    if (range?.placed && range.start === placement.rangeStart && range.end === placement.end) return placement;
     cancel();
     return null;
   }
@@ -159,10 +171,10 @@ export function createManualLyricPlacement({
     return true;
   }
 
-  function startWord(input) {
+  function startWord(input, event) {
     const take = currentPlacement();
     if (take?.mode !== "record" || take.starting || take.pending || take.index === take.words.length) return false;
-    const time = getTime();
+    const time = getInputTime(event);
     if (!Number.isFinite(time) || time < take.start - tolerance) return false;
     if (time >= take.end - tolerance) {
       transportChanged();
@@ -188,7 +200,6 @@ export function createManualLyricPlacement({
     take.marks.push({ text: take.words[take.index], start, end });
     take.index += 1;
     take.pending = null;
-    showMarkers(take);
     showFeedback("");
   }
 
@@ -200,7 +211,8 @@ export function createManualLyricPlacement({
       return;
     }
     try {
-      insert(take.marks, { recordingBeats: getBeats() });
+      const recordingBeats = getBeats().filter((beat) => beat >= take.start);
+      insert(take.marks, { recordingBeats });
       const total = take.words.length;
       showFeedback(take.index < total ? "Placed " + take.index + " of " + total + " words."
         : "Placed " + total + (total === 1 ? " word." : " words."));
@@ -214,7 +226,7 @@ export function createManualLyricPlacement({
     if (take?.mode !== "record" || take.starting) return;
     const time = getTime();
     if (!reachedOut && (!Number.isFinite(time) || time < take.end - tolerance)) {
-      render();
+      renderCue(time);
       return;
     }
     endRecording(take);
@@ -224,22 +236,23 @@ export function createManualLyricPlacement({
     showFeedback("");
   });
   draw.addEventListener("click", () => void start("draw"));
+  recordStart.addEventListener("change", () => showFeedback(""));
   record.addEventListener("click", () => void start("record"));
   mark.addEventListener("pointerdown", (event) => {
-    if (event.isPrimary && event.button === 0 && startWord(event.pointerId)) mark.setPointerCapture(event.pointerId);
+    if (event.isPrimary && event.button === 0 && startWord(event.pointerId, event)) mark.setPointerCapture(event.pointerId);
   });
   for (const eventName of ["pointerup", "pointercancel", "lostpointercapture"]) {
     mark.addEventListener(eventName, (event) => {
-      if (isRecording() && placement.pending?.input === event.pointerId) releaseWord(placement, getTime());
+      if (isRecording() && placement.pending?.input === event.pointerId) releaseWord(placement, getInputTime(event));
     });
   }
   mark.addEventListener("click", (event) => {
     // Keyboard and accessibility actions still place a one-frame word.
-    if (event.detail === 0 && startWord("button")) releaseWord(placement, getTime());
+    if (event.detail === 0 && startWord("button", event)) releaseWord(placement, getInputTime(event));
   });
-  done.addEventListener("click", () => {
+  done.addEventListener("click", (event) => {
     const take = currentPlacement();
-    const time = getTime();
+    const time = getInputTime(event);
     if (take?.mode !== "record" || !canFinishRecording(take)) return;
     endRecording(take, time);
     record.focus({ preventScroll: true });
@@ -256,14 +269,14 @@ export function createManualLyricPlacement({
       !event.target?.isContentEditable && !event.target?.matches?.("input, select, textarea:not([readonly])")) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) startWord("keyboard");
+      if (!event.repeat) startWord("keyboard", event);
     }
   }, { capture: true });
   document.addEventListener("keyup", (event) => {
     if (!isRecording() || event.key.toLowerCase() !== "t" || placement.pending?.input !== "keyboard") return;
     event.preventDefault();
     event.stopPropagation();
-    releaseWord(placement, getTime());
+    releaseWord(placement, getInputTime(event));
   }, { capture: true });
   document.defaultView?.addEventListener("blur", () => {
     if (isRecording()) releaseWord(placement, getTime());

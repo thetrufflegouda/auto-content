@@ -19,15 +19,6 @@ export function editorProjectFingerprint(draft, retainedPlan = null) {
   return fingerprint({ ...edit, plan: cutPlan(plan ?? retainedPlan) });
 }
 
-export function batchProjectFingerprint({ rows }) {
-  return fingerprint(rows.map(({ selected, plan, ...row }) => ({
-    ...row, plan: plan ? cutPlan({ ...plan, cutStart: undefined }) : null,
-  })));
-}
-
-export function projectHasChanges(editor, batch, baseline) {
-  if (editor !== null && editor !== baseline.editor) return true;
-  if (!batch) return false;
-  const original = baseline.batch?.key === batch.key ? baseline.batch.current : batch.initial;
-  return batch.current !== original;
+export function projectHasChanges(editor, baseline) {
+  return editor !== null && editor !== baseline.editor;
 }

@@ -105,7 +105,7 @@ function captionLayerMetrics(box, blur) {
 }
 
 function defaultCaptionBounds(aspect, width, height) {
-  if (aspect === "9:16") return [140, 289, 760, 1228];
+  if (aspect === "9:16") return [230, 490, 850, 1430];
   const marginX = Math.round(width * .09);
   const marginY = Math.round(height * .13);
   return [marginX, marginY, width - marginX, height - marginY];
@@ -645,18 +645,18 @@ export function createLiveLyrics(canvas) {
         canvas.hidden = false;
         drawMixedCaption(phrase, count, frame);
       }
-      return;
+      return captionChanged;
     }
-    if (!captionChanged && (!phrase || !grain || frame === grainFrame)) return;
+    if (!captionChanged && (!phrase || !grain || frame === grainFrame)) return false;
     phase = state;
     if (captionChanged) {
       context.clearRect(0, 0, canvas.width, canvas.height);
       canvas.hidden = !phrase;
     }
-    if (!phrase) return;
+    if (!phrase) return true;
     if (!grain) {
       drawCaption(context, phrase, count, frame);
-      return;
+      return true;
     }
 
     const [left, top, right, bottom] = style.area.outer;
@@ -685,6 +685,7 @@ export function createLiveLyrics(canvas) {
     context.fillStyle = grain;
     context.fillRect(left, top, width, height);
     context.restore();
+    return true;
   }
 
   function set({ words, settings, duration: span }) {

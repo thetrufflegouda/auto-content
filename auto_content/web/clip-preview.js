@@ -140,7 +140,7 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     if (preparing >= slots.length) return null;
     const version = generation;
     const isCurrent = () => generation === version;
-    const entry = { file, url: null, error: null, mode: null, forceEncode: source.forceEncode, stage: "" };
+    const entry = { file, url: null, error: null, mode: null, seen: false, forceEncode: source.forceEncode, stage: "" };
     source.windows.set(windowStart, entry);
     preparing += 1;
     void (async () => {
@@ -228,7 +228,7 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
       video.load();
     }
     if (video.error && (!video.currentSrc || video.currentSrc === slot.url)) {
-      if (entry.mode === "copy" && !entry.forceEncode && video.error.code !== 1) {
+      if ((entry.mode === "copy" || entry.mode === "direct") && !entry.forceEncode && video.error.code !== 1) {
         // Both playback slots share one replacement for this source.
         slot.positioned = false;
         pause(slot);
@@ -291,7 +291,10 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     assign(active, cut);
     const error = synchronize(active, sourceTime, playing);
     const ready = active.positioned && !error && paint(active);
-    if (ready) show(active);
+    if (ready) {
+      active.entry.seen = true;
+      show(active);
+    }
     else if (visible === active && error) show(null);
     else if (visible && visible !== active) pause(visible);
 
@@ -306,10 +309,11 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     // Keep the last decoded picture until the next slot can take over.
     if (alternate !== visible) {
       assign(alternate, upcoming);
-      if (upcoming) synchronize(alternate, upcoming.source_start, false);
+      if (upcoming && active.entry?.url) synchronize(alternate, upcoming.source_start, false);
     }
     if (error) report(error, true);
-    else report(ready && !active.video.seeking ? "" : active.entry?.stage || "Preparing shot…");
+    else if (ready || active.entry?.seen || (visible && active.entry?.url)) report("");
+    else report(active.entry?.url ? "Loading shot…" : active.entry?.stage || "Preparing shot…");
   }
 
   function reset(analysis) {
@@ -372,10 +376,15 @@ export function createClipPreview({ mount, runJob, onStatus = () => {} }) {
     report("");
   }
 
+  function hold() {
+    playing = false;
+    for (const slot of slots) pause(slot);
+  }
+
   for (const { video } of slots) {
     for (const event of ["loadedmetadata", "loadeddata", "seeked", "error", "ended"]) {
       video.addEventListener(event, reconcile);
     }
   }
-  return { set, setLook, render, clear };
+  return { set, setLook, render, hold, clear };
 }

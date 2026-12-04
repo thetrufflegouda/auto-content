@@ -7,14 +7,15 @@ import { createLyricTimeline, savedLyricsDragType } from "./lyric-timeline.js";
 import { paintPlatformGuide } from "./platform-guide.js";
 import { createSongSource, maximumExcerptLength } from "./song-source.js";
 import { createLiveLyrics, defaultLyricBox } from "./live-lyrics.js";
+import { prepareExportCaptions } from "./export-captions.js";
 import { localCaptionFace } from "./local-caption-font.js";
 import { createClipPreview } from "./clip-preview.js";
 import { createClipsBin } from "./clips-bin.js";
 import { createFootageLookControls } from "./footage-look.js";
 import { createLookPicker } from "./look-picker.js";
-import { clipFPS, clipFrame, fitClipPlan, insertClipAt } from "./clip-edits.js";
+import { clipFPS, clipFrame, fitClipPlan, insertClipAt, padClipPlan, pasteClipGroup, replaceClipSpan,
+  splitClipGaps } from "./clip-edits.js";
 import { createTimingReview } from "./timing-review.js";
-import { serializeSrt } from "./srt.js";
 import { createDraftClient } from "./draft-client.js";
 import { createEditHistory } from "./edit-history.js";
 import { planExcerptRelocation } from "./excerpt-relocation.js";
@@ -22,6 +23,7 @@ import { editorProjectFingerprint, projectHasChanges } from "./project-changes.j
 import { captionOnsetFrame, captionWordText, groupLyricPhrases } from "./lyric-phrases.js";
 
 const $ = (id) => document.getElementById(id);
+const isMac = /Mac/.test(navigator.platform);
 const mediaClockTolerance = 2e-6;
 const fieldNames = ["aspect", "framing", "captions", "position", "accent", "font", "letterCase", "layout", "lineSpacing"];
 const defaultSettings = {
@@ -39,6 +41,7 @@ const wordAppearanceFields = ["font", "letterCase", "accent", ...Object.keys(sty
 const wordStyleFields = [...wordAppearanceFields, "layout", "lineSpacing"];
 const positiveCaptionFields = new Set(["textSize", "textStretchX", "textStretchY", "textMotionDuration", "lineSpacing"]);
 const captionSliders = new Map();
+const paragraphOptions = Array.from(document.querySelectorAll(".paragraph-options [data-layout]"));
 const builtIns = [
   { id: "chorus", name: "Chorus cut", settings: defaultSettings },
   { id: "left-block", name: "Left lyric block", settings: { ...defaultSettings, layout: "left" } },
@@ -53,9 +56,9 @@ const builtIns = [
 ];
 
 const state = {
-  templates: [], sections: [], archivedSections: [], savedLyrics: [], busy: false, edit: null, output: null,
+  templates: [], videoLooks: [], sections: [], savedLyrics: [], busy: false, edit: null, output: null,
   recording: null, timelineSong: null, lyricsKey: null, lyricsCoverage: null, modelReady: false,
-  styleOverrides: new Set(), lineSpacingSet: true,
+  styleOverrides: new Set(), lineSpacingSet: true, hasParkedUnnamedEdit: false,
 };
 const form = $("setup");
 const clipsBin = createClipsBin({ onPick: pickBinClips, onPlace: placeClip, runJob });
@@ -66,6 +69,7 @@ let draftSource = null;
 let retainedPlan = null;
 let retainedFootage = null;
 let restoringDraft = false;
+let draftCueGeneration = 0;
 let audioRecovery = false;
 let clearDraftBinding = false;
 let recoveryNote = "";
@@ -73,9 +77,12 @@ let workingSectionId = "";
 let approvedSectionView = null;
 let wordStyleScope = null;
 let wordStyleGesture = null;
+const copiedStyles = new Map();
+let timelineClipboard = null;
 let projectFootageLook;
 let projectFootageGesture = null;
 let videoStyleClip = null;
+let saveLookType = "full";
 let projectName = null;
 let blankProject = null;
 let projectBaseline = null;
@@ -126,7 +133,6 @@ let selectedLyricId = null;
 let previewStart = null;
 let previewPlan = null;
 let cutLanePlan = null;
-let subtitleDownloadUrl = null;
 const lyricTimeline = createLyricTimeline({
   viewport: $("lyric-timeline-viewport"), track: $("lyric-timeline-track"),
   zoom: $("lyric-timeline-zoom"), zoomLabel: $("lyric-timeline-zoom-label"),
@@ -137,6 +143,10 @@ const lyricTimeline = createLyricTimeline({
   onCutsChange: commitCutTrack,
   onCutSelect: (index) => showVideoStyle(index, true),
   onClipStyleAction: editClipStyle,
+  canPasteStyle: (type) => copiedStyles.has(type),
+  onCopySelection: copyTimelineSelection,
+  onPasteSelection: pasteTimelineSelection,
+  canPasteSelection: (type) => timelineClipboard?.type === type && Boolean(songSource.range()?.placed),
   onClipDrop: placeClip,
   onSavedLyricsDrop: insertSavedLyrics,
   onLyricDraw: (start, end) => manualLyricPlacement.drawSpan(start, end),
@@ -172,7 +182,7 @@ const timingReview = createTimingReview({
   onError: (error) => message(timelineNotice, error.message, true),
 });
 const manualLyricPlacement = createManualLyricPlacement({
-  getRange: () => songSource.range(), getTime: sourceTime,
+  getRange: () => songSource.range(), getTime: sourceTime, getInputTime: (event) => timingReview.inputTime(event),
   getBeats: () => songSource.current()?.beats ?? [], pause: pauseMedia,
   play(start) {
     if (!seekSong(start, true)) throw new Error("Wait for the soundtrack to load before recording placement.");
@@ -185,6 +195,8 @@ const manualLyricPlacement = createManualLyricPlacement({
     timingReview.update();
     $("audition-look").disabled = recording || state.busy || $("captions").value === "off";
     $("preview-enlarge").disabled = recording;
+    if (isMac && recording) clipPreview.hold();
+    if (isMac && !recording) paintPreview();
   },
   onError: (error) => message(timelineNotice, error.message, true),
 });
@@ -199,16 +211,23 @@ const lyricBox = createLyricBox({
     paintPreview();
   },
 });
+const exportLifetime = new AbortController();
+window.addEventListener("pagehide", () => exportLifetime.abort(), { once: true });
+const prepareCaptionLayer = (id, onProgress) => prepareExportCaptions(id, { onProgress, signal: exportLifetime.signal });
 const batch = createBatchEditor({
-  api, runJob, setBusy, getTemplates: () => [...builtIns, ...state.templates],
-  audioPath: () => $("audio").value.trim(), currentFootage: () => $("footage").value,
-  choosePath, parseFootage, message,
-  songSource: () => songSource.current(), pausePlayback: pauseMedia,
+  api, runJob, message, pausePlayback: pauseMedia, prepareExportCaptions: prepareCaptionLayer,
+  onExportStatus: (text, error) => message($("batch-export-status"), text, error),
+  flush: () => draftClient.flush(),
+  chooseFolder: () => window.pywebview?.api?.choose_batch_export_folder?.(),
 });
 const versions = createTimelineVersions({
-  api, runJob, saveEdit: () => draftClient.flush(),
+  api, saveEdit: () => draftClient.flush(),
   saveDraft: async () => await window.flushAutoContentDraft() ? draftClient.revision() : null,
-  activate: activateVersion, setBusy,
+  activate: activateVersion,
+  setBusy: (busy) => {
+    setBusy(busy);
+    if (!busy && !restoringDraft) void refreshClipCatalogue();
+  },
   markChanged: (revision) => {
     if (revision > 0) window.sessionStorage.setItem(versionsChangedKey, "true");
   },
@@ -216,7 +235,7 @@ const versions = createTimelineVersions({
   readySong: () => songSource.range()?.placed ? songSource.current() : null,
   pause: pauseMedia, message,
 });
-window.flushAutoContentDraft = async () => (await Promise.all([draftClient.flush(), batch.flush()])).every(Boolean);
+window.flushAutoContentDraft = () => draftClient.flush();
 window.projectCloseState = projectCloseState;
 window.saveProjectForClose = async () => {
   if (state.busy) {
@@ -357,26 +376,33 @@ function restoreLyricRows(rows, duration) {
   lyricTimeline.setWords(lyrics.readTimedWords());
 }
 
-async function restoreDraftMedia(revision, { audio = draftSource?.audio, footage } = {}) {
+async function restoreDraftMedia(revision, { audio = draftSource?.audio, footage, reusableSongId } = {}) {
   const original = draftSource;
   let song = songSource.current();
   if (audioRecovery) {
+    const cueGeneration = ++draftCueGeneration;
     $("audio").value = audio || original.audio;
+    const source = song;
     song = await songSource.load($("audio").value, selectedSection(), {
       revision: original.audioBound ? revision : null, range: original.range,
+      reusableSongId,
     });
     if (!song) {
       songSource.showDraftRange(original.range);
       return;
     }
-    const rows = lyrics.readDraft();
     audioRecovery = false;
     state.recording = song.path;
     state.lyricsKey = original.lyricsCurrent ? currentLyricsKey() : null;
-    draftSource = { ...original, audio: song.path, audioBound: true, range: songSource.range() };
-    restoreLyricRows(rows, song.duration);
+    const range = songSource.range();
+    draftSource = { ...original, audio: song.path, audioBound: true, range };
+    if (song === source) lyricTimeline.setRange(range);
+    else restoreLyricRows(lyrics.readDraft(), song.duration);
     const cue = () => {
-      if (songSource.current() === song && original.playhead !== null) seekSong(original.playhead);
+      if (songSource.current() === song && cueGeneration === draftCueGeneration &&
+          seekSong(original.playhead ?? range.start)) {
+        lyricTimeline.revealPlayhead();
+      }
     };
     if (songSource.audio.readyState) cue();
     else songSource.audio.addEventListener("loadedmetadata", cue, { once: true });
@@ -441,7 +467,6 @@ async function startNewDraft() {
   $("lyrics-mode").value = "auto";
   $("lyrics-scope-song").checked = true;
   showSections();
-  batch.setSection(null);
   restoreLyricRows([], 0);
   lyricBox.load(null);
   loadSettings(defaultSettings);
@@ -449,16 +474,29 @@ async function startNewDraft() {
   draftClient.queue();
 }
 
-async function restoreDraft({ revision, draft, archivedSection, archivedSections = [] }) {
-  state.archivedSections = archivedSection && !archivedSections.some(({ id }) => id === archivedSection.id)
-    ? [...archivedSections, archivedSection] : archivedSections;
+async function restoreDraft({ revision, draft, projectSections, hasParkedUnnamedEdit, reusableSongId, activeDraftName }) {
+  versions.setActiveName(activeDraftName);
+  state.sections = projectSections;
+  state.hasParkedUnnamedEdit = hasParkedUnnamedEdit;
   if (!draft) { draftClient.start(revision); return; }
   restoringDraft = true;
   try {
+    draftCueGeneration += 1;
+    pauseMedia();
+    manualLyricPlacement.cancel();
+    editHistory.clear();
+    state.edit = state.output = state.recording = state.lyricsKey = null;
+    draftSource = retainedPlan = retainedFootage = approvedSectionView = null;
+    recoveryNote = "";
+    audioRecovery = Boolean(draft.audio);
+    clearDraftBinding = false;
+    message($("status"), "");
+    message(timelineNotice, "");
+    clipsBin.setStatus("");
+    showWarnings([]);
     const savedSection = sectionById(draft.section?.id);
     const section = savedSection?.revision === draft.section?.revision ? savedSection : null;
-    showSections(section?.id);
-    batch.setSection(section);
+    showSections(section?.id, { untitled: !draft.section && projectSections.length > 0 });
     $("audio").value = draft.audio;
     $("footage").value = draft.footage.join(" | ");
     $("vocal-audio").value = draft.vocal;
@@ -466,18 +504,21 @@ async function restoreDraft({ revision, draft, archivedSection, archivedSections
     $(draft.lyricsScope === "excerpt" ? "lyrics-scope-excerpt" : "lyrics-scope-song").checked = true;
     $("lyrics-text").value = draft.lyricsText;
     lyricBox.load(draft.settings.lyricBox);
+    lookPicker.setLooks(builtIns, state.templates, builtIns[0].id);
     loadSettings(draft.settings);
     state.lyricsCoverage = draft.lyricsCoverage;
-    const provisionalDuration = draft.lyrics.reduce((last, { start, end }) => Math.max(last, start ?? 0, end ?? 0),
-      Math.max(draft.range?.end ?? 0, draft.playhead ?? 0));
-    restoreLyricRows(draft.lyrics, provisionalDuration);
+    const song = songSource.current();
+    const duration = reusableSongId && song?.id === reusableSongId ? song.duration
+      : draft.lyrics.reduce((last, { start, end }) => Math.max(last, start ?? 0, end ?? 0),
+        Math.max(draft.range?.end ?? 0, draft.playhead ?? 0));
+    restoreLyricRows(draft.lyrics, duration);
     draftSource = { audio: draft.audio, audioBound: draft.audioBound, range: draft.range, playhead: draft.playhead,
       section: section ? draft.section : null, lyricsCurrent: draft.lyricsCurrent };
-    audioRecovery = Boolean(draft.audio);
     retainedPlan = draft.plan;
     retainedFootage = retainedPlan ? draft.footage : null;
     updateDraftRecovery();
-    if (draft.audio) await restoreDraftMedia(revision);
+    if (draft.audio) await restoreDraftMedia(revision, { reusableSongId });
+    else await songSource.load("");
     if (draft.section && !section) {
       message($("status"), "The saved song section changed. This draft is open as a new section with its own edits.");
     }
@@ -493,11 +534,12 @@ function setEngineStatus(text, warning = false) {
   badge.lastChild.textContent = text;
 }
 
-async function api(path, payload) {
-  const response = await fetch(path, payload === undefined ? undefined : {
+async function api(path, payload, { signal } = {}) {
+  const response = await fetch(path, payload === undefined ? { signal } : {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    signal,
   });
   const result = await response.json();
   if (!response.ok) {
@@ -508,12 +550,17 @@ async function api(path, payload) {
   return result;
 }
 
-async function runJob(path, payload, onStage = (stage) => message($("status"), stage), isCurrent = () => true) {
+async function runJob(path, payload, onStage, isCurrent) {
   const { id } = await api(path, payload);
   if (id === null) return { id, result: null };
-  const pollDelay = path === "/api/clip" ? 100 : 400;
+  const pollDelay = path === "/api/clip" || path === "/api/draft/resume" ? 100 : 400;
+  return waitForJob(id, pollDelay, onStage, isCurrent);
+}
+
+async function waitForJob(id, pollDelay, onStage = (stage) => message($("status"), stage), isCurrent = () => true) {
   while (isCurrent()) {
     const job = await api("/api/jobs/" + encodeURIComponent(id));
+    if (job.status === "cancelled") return null;
     if (job.status === "error") throw new Error(job.error || "The local job failed.");
     if (job.status === "done") return { id, result: job.result };
     onStage?.(job.stage || "Working locally…");
@@ -552,12 +599,23 @@ async function offerLyricModel() {
   }
 }
 
-function showEffectValue(control) {
+function showCaptionControl(control) {
   const unit = control.dataset.effectUnit;
-  if (!unit) return;
-  const editor = captionSliders.get(control.id)?.editor;
-  if (editor && editor !== document.activeElement) editor.value = control.value;
-  control.setAttribute("aria-valuetext", control.value + unit);
+  if (unit) {
+    const editor = captionSliders.get(control.id)?.editor;
+    if (editor && editor !== document.activeElement) editor.value = control.value;
+    control.setAttribute("aria-valuetext", `${control.value} ${unit}`);
+  }
+  if (control.id === "layout") showParagraphAlignment();
+  if (control.id === "accent") $("type-fill-value").value = control.value.toUpperCase();
+}
+
+function showParagraphAlignment() {
+  const value = $("layout").value;
+  for (const option of paragraphOptions) {
+    option.hidden = option.dataset.layout === "" && $("layout-project").hidden;
+    option.setAttribute("aria-pressed", String(option.dataset.layout === value));
+  }
 }
 
 function setCaptionControl(control, value) {
@@ -567,7 +625,7 @@ function setCaptionControl(control, value) {
     control.max = String(Math.max(slider.maximum, value));
   }
   control.value = String(value);
-  showEffectValue(control);
+  showCaptionControl(control);
 }
 
 function loadSettings(settings) {
@@ -584,7 +642,7 @@ function loadSettings(settings) {
   }
   rhythm.value = interval;
   ensureFontOption(values.font);
-  for (const field of fieldNames) $(field).value = String(values[field]);
+  for (const field of fieldNames) setCaptionControl($(field), values[field]);
   state.styleOverrides.clear();
   for (const [field, fallback] of Object.entries(styleDefaults)) {
     const control = $(field);
@@ -638,10 +696,10 @@ function captionControlValue(name) {
   return name === "textBlur" || name === "textGrain" ? Math.round(number) : number;
 }
 
-function validCaptionNumber(control) {
+function validCaptionNumber(control, name = control.id) {
   const value = control.valueAsNumber;
   return Number.isFinite(value) && !control.validity.rangeUnderflow && !control.validity.rangeOverflow
-    && (!positiveCaptionFields.has(control.id) || value > 0);
+    && (!positiveCaptionFields.has(name) || value > 0);
 }
 
 function projectWordStyle() {
@@ -701,11 +759,30 @@ function showWordStyle(ids, open = false) {
   }
 }
 
+function copySeparateStyle(type, style) {
+  copiedStyles.set(type, structuredClone(style));
+  message(timelineNotice, "Style copied.");
+}
+
 function editWordStyle(action, ids) {
   if (state.busy || !ids.length) return;
   finishWordStyleGesture();
   const before = lyrics.readWordStyles(ids);
   if (before.size !== ids.length) return;
+  if (action === "copy" || action === "paste") {
+    const id = ids[0];
+    const style = before.get(id);
+    if (!style) return;
+    if (action === "copy") {
+      copySeparateStyle("lyrics", style);
+      return;
+    }
+    const copied = copiedStyles.get("lyrics");
+    if (!copied || !lyrics.setWordStyles(new Map([[id, structuredClone(copied)]]))) return;
+    lyrics.recordWordStyles("Paste word style", before);
+    showWordStyle([id], true);
+    return;
+  }
   const project = projectWordStyle();
   const appearance = Object.fromEntries(wordAppearanceFields.map((name) => [name, project[name]]));
   const after = new Map(Array.from(before, ([id, style]) =>
@@ -791,23 +868,24 @@ function updatePreviewFrame() {
 }
 
 function sectionById(identifier) {
-  return state.sections.find(({ id }) => id === identifier)
-    ?? state.archivedSections.find(({ id }) => id === identifier) ?? null;
+  return state.sections.find(({ id }) => id === identifier) ?? null;
 }
 
 function selectedSection() {
   return sectionById($("section-select").value);
 }
 
-function showSections(selected = "") {
+function showSections(selected = "", { untitled = false } = {}) {
+  const active = sectionById(selected)?.id ?? "";
   const options = state.sections.map(({ id, name }) => new Option(name, id));
-  for (const { id, name } of state.archivedSections) {
-    if (!state.sections.some((section) => section.id === id)) options.push(new Option(name + " (project)", id));
+  if (!active || state.hasParkedUnnamedEdit) {
+    const unnamed = new Option(active || untitled ? "Untitled edit" : "No section", "");
+    unnamed.disabled = !active;
+    options.unshift(unnamed);
   }
-  $("section-select").replaceChildren(new Option("New section", ""), ...options);
-  $("section-select").value = selected;
-  if (!$("section-select").value) $("section-select").value = "";
-  workingSectionId = $("section-select").value;
+  const select = $("section-select");
+  select.replaceChildren(...options);
+  select.value = workingSectionId = active;
 }
 
 function workingAudioPath() {
@@ -829,13 +907,16 @@ function confirmEditorAction(text, label) {
 function showProjectName(name) {
   projectName = name;
   document.title = name ? name + " · Auto Content" : "Auto Content";
+  const label = $("project-name");
+  label.textContent = name || "";
+  label.title = name || "";
+  label.hidden = !name;
 }
 
 function captureProject() {
   const draft = captureDraft();
   return {
     editor: editorProjectFingerprint(draft && { ...draft, sectionName: selectedSection()?.name }, retainedPlan),
-    batch: batch.projectSnapshot(),
     lyricGroups: JSON.stringify(state.savedLyrics.map(({ id }) => id)),
   };
 }
@@ -844,8 +925,8 @@ function projectCloseState() {
   if (window.sessionStorage.getItem(versionsChangedKey)) return "dirty";
   const baseline = projectName ? projectBaseline : blankProject;
   if (!baseline) return "clean";
-  const { editor, batch, lyricGroups } = captureProject();
-  return lyricGroups !== baseline.lyricGroups || projectHasChanges(editor ?? openingEditor, batch, baseline)
+  const { editor, lyricGroups } = captureProject();
+  return lyricGroups !== baseline.lyricGroups || projectHasChanges(editor ?? openingEditor, baseline)
     ? "dirty" : "clean";
 }
 
@@ -862,12 +943,8 @@ async function connectProjectControls() {
 }
 
 async function saveProjectFile(desktop, saveAs = false) {
-  const section = selectedSection();
-  const [draftSaved, batchSaved] = await Promise.all([
-    draftClient.flush(), section ? batch.flush(section) : true,
-  ]);
-  if (!draftSaved || !batchSaved) {
-    message($("status"), "Finish saving the edit and its video drafts before saving the project.", true);
+  if (!await draftClient.flush()) {
+    message($("status"), "Finish saving the edit before saving the project.", true);
     return false;
   }
   const snapshot = captureProject();
@@ -989,15 +1066,34 @@ async function newProject() {
 
 async function activateVersion(endpoint, payload) {
   restoringDraft = true;
+  let activated;
   try {
-    await api(endpoint, payload);
+    activated = await api(endpoint, payload);
   } catch (error) {
     restoringDraft = false;
     throw error;
   }
+  timelineClipboard = null;
   // The named file still contains the timeline snapshots from the last Save Project.
   window.sessionStorage.setItem(versionsChangedKey, "true");
-  window.location.reload();
+  await restoreActivatedDraft(activated.revision);
+}
+
+async function restoreActivatedDraft(revision) {
+  const songId = songSource.current()?.id;
+  try {
+    const query = songId ? "?songId=" + encodeURIComponent(songId) : "";
+    const snapshot = await api("/api/draft" + query);
+    if (snapshot.revision !== revision || !snapshot.draft) throw new Error("The active draft changed.");
+    await restoreDraft(snapshot);
+    return true;
+  } catch (error) {
+    // The switch is already committed. Recover the active editor before allowing another write.
+    restoringDraft = true;
+    message($("status"), error.message, true);
+    window.location.reload();
+    return false;
+  }
 }
 
 function sectionView() {
@@ -1024,27 +1120,22 @@ async function requestWorkingSection(section) {
   // A native select changes its value before the change event. Flush with the old binding still in place.
   $("section-select").value = workingSectionId;
   if (state.busy || target === workingSectionId) return;
-  const previous = sectionById(workingSectionId);
   setBusy(true);
   pauseMedia();
   let reloading = false;
   try {
-    const [draftSaved, batchSaved] = await Promise.all([
-      draftClient.flush(), previous ? batch.flush(previous) : true,
-    ]);
-    if (!draftSaved || !batchSaved) {
+    if (!await draftClient.flush()) {
       message($("status"), "Finish saving the current edit before switching sections.", true);
       return;
     }
     restoringDraft = true;
-    const { restored } = await api("/api/sections/activate", {
+    const { restored, revision } = await api("/api/sections/activate", {
       id: section?.id ?? null, revision: draftClient.revision(),
       ...(section ? { sectionRevision: section.revision } : {}),
     });
     if (restored) {
       window.sessionStorage.setItem(versionsChangedKey, "true");
-      reloading = true;
-      window.location.reload();
+      reloading = !await restoreActivatedDraft(revision);
     }
   } catch (error) {
     message($("status"), error.message, true);
@@ -1052,36 +1143,40 @@ async function requestWorkingSection(section) {
     if (!reloading) {
       restoringDraft = false;
       setBusy(false);
+      void refreshClipCatalogue();
     }
   }
 }
 
 async function deleteWorkingSection() {
   const section = selectedSection();
-  if (!section || section.archived || state.busy || audioRecovery) return;
+  if (!section || state.busy || audioRecovery) return;
   if (!await confirmEditorAction(
-    `Delete “${section.name}” from saved song sections? Copies already saved in project files stay there.`, "Delete section",
+    `Delete “${section.name}” from all drafts in this project?`, "Delete section",
   )) return;
   setBusy(true);
+  pauseMedia();
+  let reloading = false;
   try {
     if (!await window.flushAutoContentDraft()) {
       message($("status"), "Finish saving the current edit before deleting this song section.", true);
       return;
     }
-    const lyricsCurrent = state.lyricsKey !== null && state.lyricsKey === currentLyricsKey();
-    const { sections } = await api("/api/sections/delete", { id: section.id, revision: section.revision });
-    state.sections = sections;
-    showSections();
-    rememberApprovedSection(null);
-    if (lyricsCurrent) state.lyricsKey = currentLyricsKey();
-    songSource.applySelection(null);
-    batch.setSection(null);
-    flagChanged();
-    message($("status"), "Song section deleted.");
+    restoringDraft = true;
+    const { draftRevision } = await api("/api/sections/delete", {
+      id: section.id, revision: section.revision, draftRevision: draftClient.revision(),
+    });
+    window.sessionStorage.setItem(versionsChangedKey, "true");
+    reloading = !await restoreActivatedDraft(draftRevision);
+    if (!reloading) message($("status"), "Song section deleted.");
   } catch (error) {
     message($("status"), error.message, true);
   } finally {
-    setBusy(false);
+    if (!reloading) {
+      restoringDraft = false;
+      setBusy(false);
+      void refreshClipCatalogue();
+    }
   }
 }
 
@@ -1094,8 +1189,10 @@ function updateInputMode() {
   clipsBin.setCanPlace(placed && !audioRecovery && !retainedPlan);
   $("section-select").disabled = state.busy || audioRecovery;
   $("section-new").disabled = state.busy;
-  $("section-rename").disabled = state.busy || (saved && (audioRecovery || section.archived));
-  $("section-delete").disabled = state.busy || audioRecovery || !saved || section.archived;
+  $("section-rename").disabled = state.busy || (saved && audioRecovery);
+  $("section-delete").disabled = state.busy || audioRecovery || !saved;
+  $("video-look-select").disabled = state.busy || !state.videoLooks.length;
+  $("save-video-look").disabled = state.busy;
   $("lyrics-source").hidden = false;
   const pasted = $("lyrics-mode").value === "paste";
   $("lyrics-paste").hidden = !pasted;
@@ -1116,7 +1213,6 @@ function updateInputMode() {
   $("add-word").disabled = state.busy || !ready;
   $("new-lyric-text").disabled = state.busy || !ready;
   $("time-lyrics").textContent = state.lyricsCoverage ? "Regenerate lyrics" : "Generate lyrics";
-  updateSubtitleDownload();
   updateSavedLyricsControls();
   lyrics.refreshLineControls();
   $("analyze").textContent = state.edit?.cuts.some(({ file }) => file !== null) ? "Regenerate video" : "Generate video";
@@ -1180,7 +1276,6 @@ async function requestWorkingSong(value, { newSection = false } = {}) {
       }
       rememberApprovedSection(null);
       lyricBox.load(null);
-      batch.setSection(null);
       flagChanged();
       return loaded;
     } finally {
@@ -1215,8 +1310,7 @@ function showClipImportWarnings(warnings = []) {
 
 async function refreshClipCatalogue() {
   if (!clipsPanel.open) return;
-  const rangePlan = cutsInRange();
-  showClipCatalogue(rangePlan);
+  showClipCatalogue(orderedPicture());
   if (state.busy || hasCurrentCuts()) return;
   const paths = parseFootage($("footage").value);
   const key = JSON.stringify(paths);
@@ -1301,7 +1395,7 @@ async function placeClip(id, dropTime) {
   const song = songSource.current();
   const range = songSource.range();
   if (!song || !range?.placed) return;
-  const plan = cutsInRange();
+  const plan = orderedPicture();
   const clips = plan ? state.edit.footage : clipCatalogue?.footage;
   const selected = clips?.find((clip) => clip.id === id);
   if (!selected) return;
@@ -1310,9 +1404,10 @@ async function placeClip(id, dropTime) {
     ? playhead : range.start);
   const previousSelection = lyricTimeline.selectedClip();
   const insert = (current, footage, clip) => {
-    const placed = insertClipAt(current.cuts, new Map(footage.map((item) => [item.id, item])),
-      time - current.start, clip, { fillGap: Number.isFinite(dropTime) });
-    if (!placed) message(timelineNotice, "Place the clip inside In and Out.", true);
+    const fillGap = Number.isFinite(dropTime) && time >= range.start && time < range.end;
+    const cuts = fillGap ? splitClipGaps(current.cuts, [range.start - current.start, range.end - current.start]) : current.cuts;
+    const placed = insertClipAt(cuts, new Map(footage.map((item) => [item.id, item])), time - current.start, clip, { fillGap });
+    if (!placed) message(timelineNotice, "Place the clip inside the song.", true);
     return placed;
   };
   if (plan) {
@@ -1337,13 +1432,14 @@ async function placeClip(id, dropTime) {
     }, (stage) => message(timelineNotice, stage));
     const clip = result.footage.find((item) => item.thumbnailUrl === selected.thumbnailUrl);
     if (!clip) throw new Error("The selected clip changed or could not be opened. Add it to Clips again.");
-    const placed = insert(result, result.footage, clip);
+    const picture = padClipPlan(result.cuts, result.start, song.duration);
+    const placed = insert(picture, result.footage, clip);
     if (!placed) return;
     editHistory.discard("cuts");
     state.edit = { id: analysisId, ...result, cutSource, sourceFootage: media.footage,
       cutStart: result.start, sectionId: result.sectionId || selectedSection()?.id };
     commitCutTrack(placed.plan, placed.index, { action: "add", previousSelection: null });
-    seekSong(result.start + placed.time);
+    seekSong(picture.start + placed.time);
   } catch (error) {
     message(timelineNotice, error.message, true);
   } finally {
@@ -1474,7 +1570,7 @@ function prepareExcerptMove(current, next) {
   const edit = state.edit;
   const coverage = state.lyricsCoverage;
   const moved = planExcerptRelocation({
-    current, next, duration: songSource.current().duration, cuts: cutsInRange()?.cuts,
+    current, next, duration: songSource.current().duration, picture: orderedPicture(),
     words: lyrics.readTimedWords(), coverage,
   });
   const previousPicture = moved.picture ? { cutStart: edit.cutStart, cuts: edit.cuts } : null;
@@ -1512,7 +1608,6 @@ function lyricsChanged() {
   if (songSource.current() && state.lyricsKey === null && (words.length || lyrics.hasUntimedWords())) {
     state.lyricsKey = currentLyricsKey();
   }
-  updateSubtitleDownload(words);
   updateReviewInfo(words.length);
   flagChanged();
 }
@@ -1618,6 +1713,14 @@ function paintPreview() {
   const playing = !audio.paused;
   lyricTimeline.updatePlayback(time);
   const sampleStarted = lookAudition?.sampleStarted;
+  if ((playing || sampleStarted !== undefined) && !previewAnimation) {
+    previewAnimation = requestAnimationFrame(() => {
+      previewAnimation = 0;
+      paintPreview();
+    });
+  }
+  // Keep the audio clock and timeline running without competing with WebKit's footage decoders.
+  if (isMac && manualLyricPlacement.isRecording()) return;
   const parkedAtOut = range?.placed && !playing && time !== null && Math.abs(time - range.end) <= mediaClockTolerance;
   const lyricTime = parkedAtOut ? pictureTime : time;
   // The browser can truncate a seek to microseconds. Keep the held export frame exact at Out.
@@ -1627,12 +1730,6 @@ function paintPreview() {
   liveLyrics.render(captionTime);
   clipPreview.render(pictureTime === null || previewStart === null ? null : pictureTime - previewStart,
     playing && pictureTime === time, audio.playbackRate);
-  if ((playing || sampleStarted !== undefined) && !previewAnimation) {
-    previewAnimation = requestAnimationFrame(() => {
-      previewAnimation = 0;
-      paintPreview();
-    });
-  }
 }
 
 function syncBoxSample(settings) {
@@ -1705,7 +1802,7 @@ function tableRow(...elements) {
 }
 
 function updateReviewInfo(timed) {
-  const count = cutsInRange()?.cuts.filter(({ file }) => file !== null).length ?? 0;
+  const count = orderedPicture()?.cuts.filter(({ file }) => file !== null).length ?? 0;
   $("review-info").textContent = `${count} ${count === 1 ? "shot" : "shots"} · ${timed} timed ${timed === 1 ? "word" : "words"}`;
 }
 
@@ -1719,24 +1816,31 @@ function isAnalyzedRange({ start, end }) {
   return Math.abs(start - state.edit.start) < 1e-6 && Math.abs(end - start - state.edit.duration) < 1e-6;
 }
 
+function orderedPicture() {
+  if (!hasCurrentCuts()) return null;
+  const { cuts, cutStart } = state.edit;
+  return padClipPlan(cuts, cutStart, songSource.current().duration);
+}
+
 function cutsInRange() {
   const range = songSource.range();
-  if (!range?.placed || !hasCurrentCuts()) return null;
+  const picture = orderedPicture();
+  if (!range?.placed || !picture) return null;
   const { start, end } = range;
-  const { cuts, footage, cutStart } = state.edit;
   const duration = end - start;
-  return { start, duration, cuts: fitClipPlan(cuts, footage, start - cutStart, duration) };
+  return { start, duration, cuts: fitClipPlan(picture.cuts, state.edit.footage, start - picture.start, duration) };
 }
 
 function showVideoStyle(index, activate = false) {
   finishProjectFootageGesture();
-  const cut = Number.isInteger(index) ? cutsInRange()?.cuts[index] : null;
+  const cut = Number.isInteger(index) ? orderedPicture()?.cuts[index] : null;
   const separated = cut?.footageLook !== undefined;
   videoStyleClip = separated ? index : null;
   const name = separated ? state.edit.footage.find(({ id }) => id === cut.file)?.name : "";
   $("video-style-label").textContent = separated ? ["Clip style", name].filter(Boolean).join(" · ") : "Project video style";
   $("video-style-project").hidden = !separated;
   footageControls.load(separated ? cut.footageLook : projectFootageLook);
+  syncVideoLookSelection();
   if (activate && cut?.file != null) {
     showProjectStyle();
     $("inspector-style").open = true;
@@ -1745,8 +1849,28 @@ function showVideoStyle(index, activate = false) {
   }
 }
 
+function syncVideoLookSelection() {
+  const select = $("video-look-select");
+  const active = footageControls.get() ?? {};
+  const matches = state.videoLooks.filter(({ look }) =>
+    Object.keys({ ...active, ...look }).every((key) => (active[key] ?? 0) === (look[key] ?? 0)));
+  if (!matches.some(({ id }) => id === select.value)) select.value = matches[0]?.id ?? "";
+}
+
+function showVideoLooks(looks, preferredId) {
+  state.videoLooks = looks;
+  const select = $("video-look-select");
+  const prompt = new Option(looks.length ? "Choose a look" : "No saved looks", "", true, true);
+  prompt.disabled = true;
+  select.replaceChildren(prompt, ...looks.map(({ id, name }) => new Option(name, id)));
+  select.disabled = state.busy || !looks.length;
+  if (preferredId) select.value = preferredId;
+  syncVideoLookSelection();
+}
+
 function changeVideoStyle(commit) {
   if (state.busy) return;
+  syncVideoLookSelection();
   const look = footageControls.get();
   if (videoStyleClip === null) {
     projectFootageGesture ??= { before: projectFootageLook };
@@ -1758,15 +1882,13 @@ function changeVideoStyle(commit) {
     return;
   }
   const index = videoStyleClip;
-  const plan = cutsInRange();
+  const plan = orderedPicture();
   if (plan?.cuts[index]?.footageLook === undefined) {
     showVideoStyle(null);
     return;
   }
-  const cuts = [...plan.cuts];
-  cuts[index] = { ...cuts[index], footageLook: look ?? {} };
-  if (commit) commitCutTrack(cuts, index, { action: "clip-style", previousSelection: index });
-  else syncCutPlan(cuts);
+  if (commit) commitClipLook(plan, index, look ?? {}, "clip-style");
+  else syncCutPlan(plan.cuts.map((cut, position) => position === index ? { ...cut, footageLook: look ?? {} } : cut));
 }
 
 function finishProjectFootageGesture() {
@@ -1777,7 +1899,10 @@ function finishProjectFootageGesture() {
   if (JSON.stringify(before) === JSON.stringify(after)) return;
   const restore = (look) => {
     projectFootageLook = look;
-    if (videoStyleClip === null) footageControls.load(look);
+    if (videoStyleClip === null) {
+      footageControls.load(look);
+      syncVideoLookSelection();
+    }
     $("output-actions").hidden = true;
     clipPreview.setLook(look);
     draftClient.queue();
@@ -1789,26 +1914,39 @@ function finishProjectFootageGesture() {
 
 function editClipStyle(action, index) {
   if (state.busy) return;
-  const plan = cutsInRange();
+  const plan = orderedPicture();
   const current = plan?.cuts[index];
   if (current?.file == null) return;
-  const cuts = [...plan.cuts];
-  const cut = cuts[index] = { ...current };
-  if (action === "separate") {
-    cut.footageLook ??= { ...projectFootageLook };
-  } else {
-    delete cut.footageLook;
+  if (action === "copy") {
+    if (current.footageLook !== undefined) copySeparateStyle("video", current.footageLook);
+    return;
   }
-  if (!commitCutTrack(cuts, index, { action, previousSelection: index, clipStyle: true })) return;
+  let look;
+  if (action === "separate") {
+    look = current.footageLook ?? { ...projectFootageLook };
+  } else if (action === "paste") {
+    const copied = copiedStyles.get("video");
+    if (current.footageLook === undefined || !copied) return;
+    look = structuredClone(copied);
+  }
+  if (!commitClipLook(plan, index, look, action)) return;
   showVideoStyle(index, true);
   const time = sourceTime();
-  if (time !== null && (time < plan.start + cut.start || time >= plan.start + cut.end)) {
-    seekSong(plan.start + cut.start + .5 / clipFPS);
+  if (time !== null && (time < plan.start + current.start || time >= plan.start + current.end)) {
+    seekSong(plan.start + current.start + .5 / clipFPS);
   }
 }
 
+function commitClipLook(plan, index, look, action) {
+  const next = plan.cuts.slice();
+  const target = next[index] = { ...next[index] };
+  if (look === undefined) delete target.footageLook;
+  else target.footageLook = look;
+  return commitCutTrack(next, index, { action, previousSelection: index, clipStyle: true });
+}
+
 function syncCutPlan(draft = null) {
-  const plan = cutsInRange();
+  const plan = orderedPicture();
   if (!draft) showClipCatalogue(plan);
   if (!plan) {
     if (cutLanePlan !== null) lyricTimeline.setCuts();
@@ -1844,13 +1982,15 @@ function syncCutPlan(draft = null) {
 
 const cutEditLabels = { move: "move clips", roll: "roll cut", slip: "slip shot", slide: "slide shot",
   split: "split shot", trim: "trim shot", replace: "replace shot", add: "add clip", delete: "delete clip",
-  "clip-style": "change clip style", separate: "separate clip style", reset: "return to project style" };
+  "clip-style": "change clip style", separate: "separate clip style", reset: "return to project style",
+  paste: "paste clip style" };
 
-function commitCutTrack(cuts, nextSelection, { action, previousSelection, selections, previousSelections, clipStyle = false }) {
-  const plan = cutsInRange();
+function commitCutTrack(cuts, nextSelection, { action, previousSelection, selections, previousSelections,
+  clipStyle = false }) {
+  const plan = orderedPicture();
   if (!plan) return false;
-  if (JSON.stringify(cuts) === JSON.stringify(plan.cuts)) return true;
   const edit = state.edit;
+  if (JSON.stringify(cuts) === JSON.stringify(plan.cuts)) return true;
   const before = { start: edit.cutStart, cuts: edit.cuts, selected: previousSelection, indices: previousSelections };
   const after = { start: plan.start, cuts: cuts.map((cut) => ({ ...cut })), selected: nextSelection, indices: selections };
   const restore = ({ start, cuts: shots, selected, indices }) => {
@@ -1871,14 +2011,120 @@ function commitCutTrack(cuts, nextSelection, { action, previousSelection, select
   return true;
 }
 
+function copyTimelineSelection(type) {
+  if (state.busy || lyricTimeline.isEditing() || manualLyricPlacement.isActive()) return false;
+  const picture = orderedPicture();
+  const indices = lyricTimeline.selectedClips();
+  if (type !== "lyrics" && picture && indices.length) {
+    const selected = indices.map((index) => picture.cuts[index]).filter((cut) => cut?.file != null);
+    if (!selected.length) return false;
+    const first = clipFrame(selected[0].start);
+    const cuts = selected.map((cut) => ({ ...cut, start: (clipFrame(cut.start) - first) / clipFPS,
+      end: (clipFrame(cut.end) - first) / clipFPS }));
+    timelineClipboard = { type: "video", analysisId: state.edit.id, cuts: structuredClone(cuts) };
+    message(timelineNotice, cuts.length === 1 ? "Copied clip." : `Copied ${cuts.length} clips.`);
+    return true;
+  }
+  if (type === "video") return false;
+  const words = lyrics.copySelection(lyricTimeline.getStyleSelection(), { relative: true });
+  if (!words.length) return false;
+  timelineClipboard = { type: "lyrics", words };
+  message(timelineNotice, "Copied lyrics.");
+  return true;
+}
+
+async function prepareVideoInventory(fromAnalysisId, analysisId, cuts, indices, footage, song, range) {
+  const { id, result } = await runJob("/api/clipboard/prepare-video", {
+    fromAnalysisId, files: [...new Set(indices.map((index) => cuts[index].file))],
+    ...(analysisId ? { analysisId } : {}), songId: song.id, start: range.start, duration: range.end - range.start,
+    settings: getSettings(), footage,
+  });
+  const remapped = cuts.slice();
+  for (const index of indices) {
+    const cut = cuts[index];
+    const file = result.fileMap[cut.file];
+    if (!file) throw new Error("A clip could not be linked in this section.");
+    remapped[index] = { ...cut, file };
+  }
+  return { id, result, cuts: remapped, sourceFootage: result.restoredFootage };
+}
+
+async function pasteVideoSelection(clipboard, time) {
+  const song = songSource.current();
+  const range = songSource.range();
+  if (!song || !range?.placed || audioRecovery || retainedPlan) {
+    throw new Error("Relink the media and place In and Out before pasting clips.");
+  }
+  const current = orderedPicture();
+  const duration = range.end - range.start;
+  const gap = { file: null, start: 0, end: Math.max(1, clipFrame(duration)) / clipFPS, source_start: 0 };
+  const picture = current ?? padClipPlan([gap], range.start, song.duration);
+  const placed = pasteClipGroup(picture.cuts, clipboard.cuts, Math.max(range.start, time) - picture.start,
+    range.end - picture.start);
+  if (!placed) throw new Error("No empty space after the playhead fits all the copied clips between In and Out.");
+
+  const footageField = $("footage");
+  const before = { edit: state.edit, footage: footageField.value, indices: lyricTimeline.selectedClips() };
+  const section = selectedSection();
+  pauseMedia();
+  setBusy(true);
+  try {
+    const { id, result, cuts, sourceFootage } = await prepareVideoInventory(clipboard.analysisId,
+      current ? before.edit.id : null, placed.plan, placed.indices, parseFootage(before.footage), song, range);
+    const edit = { id, ...result, cuts, cutStart: picture.start, sourceFootage,
+      cutSource: currentCutSource(song.path, sourceFootage), sectionId: section?.id ?? null,
+      sectionRevision: section?.revision ?? null };
+    const after = { edit, footage: sourceFootage.join(" | "), indices: placed.indices };
+    const restore = ({ edit: snapshot, footage, indices }) => {
+      state.edit = snapshot;
+      footageField.value = footage;
+      flagChanged();
+      lyricTimeline.setSelectedCut(indices.at(-1) ?? null, indices);
+      updateInputMode();
+      return true;
+    };
+    restore(after);
+    editHistory.record("cuts", { label: "Paste clips", undo: () => restore(before), redo: () => restore(after) });
+    seekSong(picture.start + placed.time);
+    lyricTimeline.revealPlayhead();
+    message(timelineNotice, placed.indices.length === 1 ? "Pasted clip." : `Pasted ${placed.indices.length} clips.`);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function pasteTimelineSelection(type) {
+  const clipboard = timelineClipboard;
+  if (!clipboard || (type && type !== clipboard.type) || state.busy || lyricTimeline.isEditing() ||
+    manualLyricPlacement.isActive()) return;
+  const time = sourceTime();
+  try {
+    if (!Number.isFinite(time)) throw new Error("Move the playhead to where you want to paste.");
+    if (clipboard.type === "video") {
+      await pasteVideoSelection(clipboard, time);
+    } else {
+      pauseMedia();
+      lyrics.insertGroup(clipboard.words, time, { nextGap: true, label: "Paste lyrics" });
+      lyricTimeline.revealPlayhead();
+      message(timelineNotice, "Pasted lyrics.");
+    }
+  } catch (error) {
+    message(timelineNotice, error.message, true);
+  }
+}
+
 function loadTimedLyrics(result) {
   const span = songSource.current().duration;
+  const parked = lyrics.readDraft().filter(({ start, end }) => Number.isFinite(start) && Number.isFinite(end) &&
+    (end <= result.start || start >= result.start + result.duration));
+  const firstLine = parked.reduce((next, word) => Math.max(next, (word.line ?? -1) + 1), 0);
   const words = result.words.map((word) => ({
     ...word,
     start: Number.isFinite(word.start) ? Math.min(span, result.start + word.start) : null,
     end: Number.isFinite(word.end) ? Math.min(span, result.start + word.end) : null,
+    ...(Number.isInteger(word.line) ? { line: firstLine + word.line } : {}),
   }));
-  lyrics.reset(words, span);
+  lyrics.reset([...parked, ...words].sort((first, second) => (first.start ?? Infinity) - (second.start ?? Infinity)), span);
   $("lyrics-note").textContent = words.length
     ? "Word and line times are measured from the start of the song."
     : "Generate lyrics or add them at the playhead.";
@@ -1897,13 +2143,6 @@ function wordsInSpan(start, duration, requireComplete) {
   return clipWords(lyrics.read(requireComplete), start, duration);
 }
 
-function updateSubtitleDownload(words) {
-  const range = songSource.range();
-  $("download-srt").disabled = state.busy || !songSource.current() || !range?.placed ||
-    (selectedSection() && state.lyricsKey !== currentLyricsKey()) ||
-    !(words ?? lyrics.readTimedWords()).some((word) => word.start < range.end && word.end > range.start);
-}
-
 function updateSavedLyricsControls() {
   const select = $("saved-lyrics-select");
   select.disabled = state.busy || !state.savedLyrics.length;
@@ -1911,6 +2150,12 @@ function updateSavedLyricsControls() {
   const insert = $("insert-saved-lyrics");
   insert.disabled = state.busy || !songSource.range()?.placed || !select.value;
   insert.draggable = !insert.disabled;
+  $("delete-saved-lyrics").disabled = state.busy || !select.value;
+  const desktop = window.pywebview?.api;
+  $("import-saved-lyrics").hidden = !desktop?.import_lyric_group;
+  $("export-saved-lyrics").hidden = !desktop?.export_lyric_group;
+  $("import-saved-lyrics").disabled = state.busy;
+  $("export-saved-lyrics").disabled = state.busy || !select.value;
 }
 
 function showSavedLyrics(groups, selected = "") {
@@ -1937,26 +2182,45 @@ function insertSavedLyrics(id, time = sourceTime()) {
   }
 }
 
-function downloadSubtitles() {
-  if ($("download-srt").disabled) return;
-  const notice = $("word-notice");
-  const { start, end } = songSource.range();
+async function deleteSavedLyrics() {
+  if ($("delete-saved-lyrics").disabled) return;
+  const group = state.savedLyrics.find(({ id }) => id === $("saved-lyrics-select").value);
+  if (!group || !await confirmEditorAction(
+    `Delete “${group.name}” from Saved lyrics? Lyrics on the timeline will stay in place.`, "Delete saved lyrics",
+  )) return;
+  setBusy(true);
   try {
-    const video = $("output-actions").hidden ? null : state.output;
-    const duration = Math.min(end - start, video?.duration ?? Infinity);
-    const subtitles = serializeSrt(wordsInSpan(start, duration, true), duration, $("aspect").value);
-    if (!subtitles) throw new Error("No timed lyrics fit inside the marked excerpt.");
-    const videoName = video?.fileName;
-    const songName = songSource.current().audio.name.replace(/\.[^.]+$/, "") || "Auto Content";
-    const link = document.createElement("a");
-    link.download = videoName ? videoName.replace(/\.mp4$/i, ".srt") : songName + " - lyrics.srt";
-    if (subtitleDownloadUrl) URL.revokeObjectURL(subtitleDownloadUrl);
-    subtitleDownloadUrl = URL.createObjectURL(new Blob([subtitles], { type: "application/x-subrip;charset=utf-8" }));
-    link.href = subtitleDownloadUrl;
-    link.click();
-    message(notice, "");
+    const { groups } = await api("/api/lyric-groups/delete", { id: group.id });
+    showSavedLyrics(groups);
+    window.sessionStorage.setItem(versionsChangedKey, "true");
+    message($("word-notice"), "Deleted " + group.name + ".");
   } catch (error) {
-    message(notice, error.message, true);
+    message($("word-notice"), error.message, true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function transferSavedLyrics(action) {
+  const button = $(action + "-saved-lyrics");
+  if (button.disabled || button.hidden) return;
+  const desktop = window.pywebview.api;
+  setBusy(true);
+  try {
+    if (action === "export") {
+      const name = await desktop.export_lyric_group($("saved-lyrics-select").value, projectWordStyle());
+      if (name) message($("word-notice"), "Saved " + name + ".");
+    } else {
+      const result = await desktop.import_lyric_group();
+      if (!result) return;
+      showSavedLyrics(result.groups, result.id);
+      window.sessionStorage.setItem(versionsChangedKey, "true");
+      message($("word-notice"), "Saved lyrics imported.");
+    }
+  } catch (error) {
+    message($("word-notice"), error.message, true);
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -1970,13 +2234,16 @@ async function exportEdit(plan, words, settings) {
   }
   pauseMedia();
   message($("status"), "Exporting locally…");
-  const { id, result } = await runJob("/api/render", {
-    id: state.edit.id, words, cuts: plan.cuts, settings, settingsSnapshot: true,
+  const { id } = await api("/api/render", {
+    id: state.edit.id, words, cuts: plan.cuts, settings, settingsSnapshot: true, previewCaptions: true,
     ...(!isAnalyzedRange(songSource.range()) ? { start: plan.start, duration: plan.duration } : {}),
     ...(destination ? { destination } : {}),
   });
-  const fileName = result.fileName || result.outputPath?.split(/[/\\]/).at(-1);
-  state.output = { id, fileName, duration: clipFrame(result.duration) / clipFPS };
+  await prepareCaptionLayer(id, (status) => message($("status"), status));
+  const output = await waitForJob(id, 400);
+  if (!output) throw new Error("The export was canceled.");
+  const { result } = output;
+  state.output = { id };
   $("download").href = result.downloadUrl || result.previewUrl;
   $("output-actions").hidden = false;
   $("reveal").hidden = !desktop?.reveal;
@@ -2034,16 +2301,30 @@ async function analyzeEdit(lyricsOnly = false, regenerate = false) {
     if (!lyricsOnly) {
       const before = {
         edit: state.edit, plan: retainedPlan, footage: retainedFootage, note: recoveryNote,
+        footageInput: $("footage").value,
         selected: lyricTimeline.selectedClip(), selections: lyricTimeline.selectedClips(), styleClip: videoStyleClip,
       };
+      let edit = { id, ...result, cutSource, sourceFootage: media.footage, cutStart: result.start,
+        sectionId: result.sectionId || section?.id };
+      const picture = orderedPicture();
+      if (picture) {
+        const replaced = replaceClipSpan(picture, result, before.edit.footage);
+        if (replaced.parkedIndices.length) {
+          const combined = await prepareVideoInventory(before.edit.id, id, replaced.cuts, replaced.parkedIndices,
+            media.footage, song, songSource.range());
+          edit = { ...edit, ...combined.result, id: combined.id, cuts: combined.cuts, cutStart: replaced.start,
+            sourceFootage: combined.sourceFootage, cutSource: currentCutSource(song.path, combined.sourceFootage),
+            sectionId: section?.id ?? null };
+        }
+      }
       const after = {
-        edit: { id, ...result, cutSource, sourceFootage: media.footage, cutStart: result.start,
-          sectionId: result.sectionId || section?.id },
+        edit, footageInput: edit.sourceFootage.join(" | "),
         plan: null, footage: null, note: "", selected: null, selections: [], styleClip: null,
       };
       const restore = (snapshot) => {
         if (songSource.current() !== song) return false;
         state.edit = snapshot.edit;
+        $("footage").value = snapshot.footageInput;
         retainedPlan = snapshot.plan;
         retainedFootage = snapshot.footage;
         recoveryNote = snapshot.note;
@@ -2118,7 +2399,6 @@ form.addEventListener("submit", (event) => {
   void analyzeEdit(false, event.submitter === $("analyze"));
 });
 $("time-lyrics").addEventListener("click", () => void analyzeEdit(true));
-$("download-srt").addEventListener("click", downloadSubtitles);
 $("saved-lyrics-select").addEventListener("change", updateSavedLyricsControls);
 $("save-selected-lyrics").addEventListener("click", () => {
   if ($("save-selected-lyrics").disabled) return;
@@ -2126,6 +2406,9 @@ $("save-selected-lyrics").addEventListener("click", () => {
   if (lyricGroupToSave.length) showSectionDialog("lyrics");
 });
 $("insert-saved-lyrics").addEventListener("click", () => insertSavedLyrics($("saved-lyrics-select").value));
+$("delete-saved-lyrics").addEventListener("click", deleteSavedLyrics);
+$("import-saved-lyrics").addEventListener("click", () => void transferSavedLyrics("import"));
+$("export-saved-lyrics").addEventListener("click", () => void transferSavedLyrics("export"));
 $("insert-saved-lyrics").addEventListener("dragstart", (event) => {
   if ($("insert-saved-lyrics").disabled) {
     event.preventDefault();
@@ -2141,11 +2424,27 @@ document.addEventListener("keydown", (event) => {
   lyrics.handleLineShortcut(event);
 });
 document.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || event.repeat || event.altKey || !(event.ctrlKey || event.metaKey)
-    || event.target.isContentEditable || event.target.closest?.("input, textarea, select")) return;
+  if (event.defaultPrevented || event.repeat || event.altKey || event.isComposing || event.ctrlKey === event.metaKey) return;
   const key = event.key.toLowerCase();
-  if ((key === "z" || key === "y") && applyHistory(key === "y" || event.shiftKey ? "redo" : "undo")) {
+  if (key !== "z" && key !== "y") return;
+  if (event.target.isContentEditable || event.target.closest?.(
+    "textarea:read-write, input:read-write:is(:not([type]), [type=text], [type=search], [type=number], [type=email], [type=url], [type=tel], [type=password])",
+  )) return;
+  if (applyHistory(key === "y" || event.shiftKey ? "redo" : "undo")) {
     event.preventDefault();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.repeat || event.altKey || event.shiftKey || event.isComposing ||
+    event.ctrlKey === event.metaKey || event.target.isContentEditable || document.querySelector("dialog[open]")) return;
+  const key = event.key.toLowerCase();
+  const field = event.target.closest?.("input, textarea, select");
+  if (field && !(key === "v" && field.id === "section-select")) return;
+  if (key === "c" && window.getSelection()?.type !== "Range" && copyTimelineSelection()) {
+    event.preventDefault();
+  } else if (key === "v" && timelineClipboard && !state.busy) {
+    event.preventDefault();
+    void pasteTimelineSelection();
   }
 });
 
@@ -2180,6 +2479,11 @@ function handlePlaybackKey(event) {
   const target = event.target;
   if (target.isContentEditable
     || target.matches?.(':is(textarea, input:not([type]), input[type="text"], input[type="search"]):read-write')) return;
+  if ($("batch-panel").open) {
+    event.preventDefault();
+    if (event.type === "keydown" && !event.repeat) void batch.togglePlayback();
+    return;
+  }
   event.preventDefault();
   if (event.type === "keydown" && !event.repeat) void togglePlayback();
 }
@@ -2209,6 +2513,7 @@ for (const field of wordStyleFields) {
   const control = $(field);
   if (field === "font" || field === "letterCase" || field === "layout") {
     control.addEventListener("change", () => {
+      if (field === "layout") showParagraphAlignment();
       if (!wordStyleScope) return;
       applyCaptionControl(field);
       finishCaptionControl();
@@ -2219,30 +2524,45 @@ for (const field of wordStyleFields) {
     const editor = document.createElement("input");
     editor.type = "number";
     editor.step = control.step;
-    if (field !== "textShadowAngle") editor.min = "0";
+    if (field !== "textShadowAngle" && field !== "textTracking") editor.min = "0";
     const unit = control.dataset.effectUnit;
     const fieldset = control.closest("fieldset");
     const name = control.parentElement.querySelector("label").textContent;
-    editor.setAttribute("aria-label", fieldset.querySelector("legend").textContent + " " + name + " (" + unit + ")");
+    const group = control.closest(".caption-effect-slider") ? fieldset.querySelector("legend").textContent + " " : "";
+    editor.setAttribute("aria-label", group + name + " value");
     control.parentElement.querySelector("output").replaceWith(editor);
     captionSliders.set(field, { minimum: Number(control.min), maximum: Number(control.max), editor });
     editor.addEventListener("input", () => {
-      if (editor.disabled || !validCaptionNumber(editor)) return;
+      if (editor.disabled || !validCaptionNumber(editor, field)) return;
       setCaptionControl(control, editor.valueAsNumber);
       applyCaptionControl(field);
     });
     editor.addEventListener("change", finishCaptionControl);
     editor.addEventListener("blur", () => { editor.value = control.value; });
-    showEffectValue(control);
+    showCaptionControl(control);
   }
   control.addEventListener("input", () => {
-    showEffectValue(control);
+    showCaptionControl(control);
     applyCaptionControl(field);
   });
   control.addEventListener("change", finishCaptionControl);
 }
+for (const option of paragraphOptions) {
+  option.addEventListener("click", () => {
+    const layout = $("layout");
+    if (layout.value === option.dataset.layout) return;
+    layout.value = option.dataset.layout;
+    layout.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
 $("word-style-project").addEventListener("click", showProjectStyle);
 $("video-style-project").addEventListener("click", () => showVideoStyle(null));
+$("video-look-select").addEventListener("change", ({ target }) => {
+  const saved = state.videoLooks.find(({ id }) => id === target.value);
+  if (state.busy || !saved) return;
+  footageControls.load(saved.look);
+  changeVideoStyle(true);
+});
 $("audition-look").addEventListener("click", () => setLookAudition(lookAudition === null));
 
 const fontBrowser = $("font-browser");
@@ -2350,11 +2670,13 @@ const previewHome = previewFrame.parentElement;
 const previewEnlarged = $("preview-enlarged");
 const previewEnlarge = $("preview-enlarge");
 const enlargedPreviewStage = $("enlarged-preview-stage");
-previewEnlarge.addEventListener("click", () => {
-  if (lyricBox.visible() || document.querySelector("dialog[open]")) return;
+function openEnlargedPreview() {
+  if (previewEnlarge.disabled || lyricBox.visible() || document.querySelector("dialog[open]")) return;
   previewEnlarged.showModal();
   enlargedPreviewStage.append(previewFrame);
-});
+}
+previewEnlarge.addEventListener("click", openEnlargedPreview);
+previewFrame.addEventListener("click", openEnlargedPreview);
 $("preview-close").addEventListener("click", () => previewEnlarged.close());
 previewEnlarged.addEventListener("click", (event) => {
   if (event.target === previewEnlarged || event.target === enlargedPreviewStage) previewEnlarged.close();
@@ -2400,7 +2722,10 @@ for (const option of skinOptions) {
 $("project-new").addEventListener("click", () => void newProject());
 $("project-open").addEventListener("click", () => void openProject());
 $("project-save").addEventListener("click", () => void saveProject());
-window.addEventListener("pywebviewready", () => void connectProjectControls());
+window.addEventListener("pywebviewready", () => {
+  updateSavedLyricsControls();
+  void connectProjectControls();
+});
 void connectProjectControls();
 document.addEventListener("keydown", (event) => {
   if (event.ctrlKey === event.metaKey || event.altKey || event.defaultPrevented || event.isComposing
@@ -2561,7 +2886,9 @@ $("section-form").addEventListener("submit", async (event) => {
     $("confirm-section").disabled = true;
     setBusy(true);
     try {
-      const { id, groups } = await api("/api/lyric-groups", { name, words: lyricGroupToSave });
+      const { id, groups } = await api("/api/lyric-groups", {
+        name, words: lyricGroupToSave, baseStyle: projectWordStyle(),
+      });
       showSavedLyrics(groups, id);
       window.sessionStorage.setItem(versionsChangedKey, "true");
       $("section-dialog").close();
@@ -2592,12 +2919,16 @@ $("section-form").addEventListener("submit", async (event) => {
   try {
     if (rename) {
       if (name !== rename.name) {
+        if (!await draftClient.flush()) {
+          message($("section-notice"), "Finish saving the current edit before renaming this section.", true);
+          return;
+        }
         const { sections } = await api("/api/sections/rename", {
           id: rename.id, revision: rename.revision, previousName: rename.name, name,
+          draftRevision: draftClient.revision(),
         });
         state.sections = sections;
         showSections(rename.id);
-        batch.setSection(selectedSection());
         message($("status"), "Song section renamed.");
       }
       $("section-dialog").close();
@@ -2605,20 +2936,16 @@ $("section-form").addEventListener("submit", async (event) => {
     }
     const original = selectedSection();
     const section = creating ? null : original;
-    const updating = section && !section.archived;
     const start = range.start;
     const duration = range.end - range.start;
     const plan = cutsInRange();
     const words = wordsInSpan(start, duration, true);
-    const [draftSaved, batchSaved] = await Promise.all([
-      draftClient.flush(), original ? batch.flush(original) : true,
-    ]);
-    if (!draftSaved || !batchSaved) {
+    if (!await draftClient.flush()) {
       message($("section-notice"), "Finish saving the current edit before saving this section.", true);
       return;
     }
     const { id, sections, draftRevision } = await api("/api/sections", {
-      ...(updating ? { id: section.id, revision: section.revision } : {}),
+      ...(section ? { id: section.id, revision: section.revision } : {}),
       ...(plan ? { analysisId: state.edit.id, cuts: plan.cuts } : {}),
       name, songId: song.id, start, duration, words, draftRevision: draftClient.revision(),
       settings: getSettings(), settingsSnapshot: true,
@@ -2635,7 +2962,6 @@ $("section-form").addEventListener("submit", async (event) => {
     songSource.applySelection(selected);
     rememberApprovedSection(selected);
     updateInputMode();
-    batch.setSection(selected);
     draftClient.start(draftRevision);
     $("section-dialog").close();
     message($("status"), creating ? "Song section created." : "Song section saved.");
@@ -2647,34 +2973,44 @@ $("section-form").addEventListener("submit", async (event) => {
   }
 });
 
-$("open-save").addEventListener("click", () => {
-  const chosen = lookPicker.current();
-  const existing = state.templates.some(({ id }) => id === chosen?.id);
-  $("template-name").value = existing ? chosen.name : "";
+function openSaveLook(type) {
+  if (state.busy || $("save-dialog").open || $("save-template").disabled) return;
+  saveLookType = type;
+  const video = type === "video";
+  const chosen = video ? $("video-look-select").value : lookPicker.current()?.id;
+  const existing = (video ? state.videoLooks : state.templates).find(({ id }) => id === chosen);
+  $("save-look-title").textContent = video ? "Save video look" : "Save look";
+  $("template-name").value = existing?.name ?? "";
   message($("template-notice"), "");
   $("save-dialog").showModal();
   $("template-name").focus();
   $("template-name").select();
-});
+}
+
+$("open-save").addEventListener("click", () => openSaveLook("full"));
+$("save-video-look").addEventListener("click", () => openSaveLook("video"));
 $("cancel-save").addEventListener("click", () => $("save-dialog").close());
 $("template-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if ($("save-template").disabled) return;
   const name = $("template-name").value.trim();
   if (!name) {
     message($("template-notice"), "Enter a name for this look.", true);
     return;
   }
-  const existing = state.templates.find((template) => template.name.toLowerCase() === name.toLowerCase());
-  const settings = getSettings();
   $("save-template").disabled = true;
   try {
-    const result = await api("/api/templates", {
-      name, settings, settingsSnapshot: true, ...(existing ? { id: existing.id } : {}),
-    });
-    state.templates = result.templates;
-    const saved = state.templates.find((template) => template.name === name);
-    lookPicker.setLooks(builtIns, state.templates, saved?.id);
-    batch.refreshTemplates();
+    if (saveLookType === "video") {
+      const { videoLooks } = await api("/api/video-looks", { name, look: footageControls.get() ?? {} });
+      showVideoLooks(videoLooks, videoLooks.find((look) => look.name === name)?.id);
+    } else {
+      const existing = state.templates.find((template) => template.name.toLowerCase() === name.toLowerCase());
+      const { templates } = await api("/api/templates", {
+        name, settings: getSettings(), settingsSnapshot: true, ...(existing ? { id: existing.id } : {}),
+      });
+      state.templates = templates;
+      lookPicker.setLooks(builtIns, templates, templates.find((template) => template.name === name)?.id);
+    }
     $("save-dialog").close();
     message($("status"), "Look saved.");
   } catch (error) {
@@ -2693,7 +3029,7 @@ try {
   const [result, draft, savedLyrics] = await Promise.all([api("/api/state"), api("/api/draft"), api("/api/lyric-groups")]);
   setSkin(result.skin);
   state.templates = result.templates;
-  state.sections = result.sections || [];
+  showVideoLooks(result.videoLooks);
   showFontFamilies(result.fonts);
   lookPicker.setLooks(builtIns, state.templates);
   showSections();

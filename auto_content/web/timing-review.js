@@ -9,6 +9,8 @@ export function createTimingReview({
   let availableRange = null;
   let auditionRange = null;
   let playbackStarted = false;
+  let playbackSince = null;
+  let playbackRate = null;
 
   function update() {
     const ready = getReady();
@@ -36,6 +38,7 @@ export function createTimingReview({
   function beforePlay() {
     const range = playbackRange();
     if (range && (audio.currentTime < range.start || audio.currentTime >= range.end)) {
+      playbackSince = null;
       audio.currentTime = range.start;
     }
   }
@@ -54,9 +57,25 @@ export function createTimingReview({
 
   function reset() {
     playbackStarted = false;
+    playbackSince = null;
     looping = false;
     auditionRange = null;
     update();
+  }
+
+  function resumeClock() {
+    playbackSince = !audio.paused && !audio.seeking && audio.readyState >= 3 ? performance.now() : null;
+    playbackRate = audio.playbackRate;
+  }
+
+  function inputTime(event) {
+    const time = audio.readyState ? audio.currentTime : null;
+    const stamp = event?.timeStamp;
+    if (time === null || !Number.isFinite(stamp) || playbackSince === null || stamp < playbackSince || audio.paused
+      || audio.ended || audio.seeking || audio.readyState < 3 || audio.playbackRate !== playbackRate) return time;
+    const elapsed = performance.now() - stamp;
+    // Use the time the input arrived while the soundtrack has a continuous clock.
+    return elapsed < 0 ? time : Math.max(0, time - elapsed * playbackRate / 1000);
   }
 
   loopButton.title = "Loop from In to Out";
@@ -67,6 +86,10 @@ export function createTimingReview({
     audio.playbackRate = rate;
   });
   audio.addEventListener("play", () => { playbackStarted = true; });
+  for (const event of ["playing", "seeked", "ratechange"]) audio.addEventListener(event, resumeClock);
+  for (const event of ["waiting", "seeking", "pause", "ended", "emptied"]) {
+    audio.addEventListener(event, () => { playbackSince = null; });
+  }
   audio.addEventListener("pause", () => { if (!audio.ended) playbackStarted = false; });
   audio.addEventListener("ended", () => {
     // The final Out marker can coincide with the soundtrack's end.
@@ -77,5 +100,5 @@ export function createTimingReview({
     void audio.play().catch(onError);
   });
 
-  return { update, setAuditionRange, beforePlay, keepInLoop, reset };
+  return { update, setAuditionRange, beforePlay, keepInLoop, reset, inputTime };
 }

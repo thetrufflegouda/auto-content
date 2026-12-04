@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Auto Content"
 BUNDLE_ID = "com.goudaworld.autocontent"
+PROJECT_TYPE = BUNDLE_ID + ".project"
 
 
 def run(*args, **kwargs):
@@ -58,6 +59,21 @@ def normalize_bundle_permissions(app):
                 entry.chmod(0o755 if mode & 0o111 else 0o644)
 
 
+def configure_bundle_info(fields, version):
+    fields.update(
+        CFBundleShortVersionString=version, CFBundleVersion=version, LSMinimumSystemVersion="14.0",
+        CFBundleDocumentTypes=[{
+            "CFBundleTypeName": "Auto Content Project", "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Owner", "LSItemContentTypes": [PROJECT_TYPE],
+        }],
+        UTExportedTypeDeclarations=[{
+            "UTTypeIdentifier": PROJECT_TYPE, "UTTypeDescription": "Auto Content Project",
+            "UTTypeConformsTo": ["public.data", "public.content"],
+            "UTTypeTagSpecification": {"public.filename-extension": ["acproject"]},
+        }],
+    )
+
+
 def bundle(work, media, app_identity, version, runtime_materials=None):
     vendor = stage_lyric_engine(work)
     command = [
@@ -94,7 +110,7 @@ def bundle(work, media, app_identity, version, runtime_materials=None):
     app = work / "dist" / (APP_NAME + ".app")
     plist = app / "Contents" / "Info.plist"
     fields = plistlib.loads(plist.read_bytes())
-    fields.update(CFBundleShortVersionString=version, CFBundleVersion=version, LSMinimumSystemVersion="14.0")
+    configure_bundle_info(fields, version)
     plist.write_bytes(plistlib.dumps(fields))
     signing_options = ()
     if app_identity != "-":

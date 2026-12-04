@@ -75,10 +75,10 @@ def _digest(value, label):
     return value
 
 
-def _cut_bounds(cut, previous_frame, duration):
+def _cut_bounds(cut, previous_frame, duration=None):
     start = _number(cut.get("start"), "cut start")
     end = _number(cut.get("end"), "cut end")
-    if not start < end <= duration:
+    if start >= end or not math.isfinite(end * FPS) or (duration is not None and end > duration):
         raise ValueError("The project contains a cut outside the timeline.")
     first, last = _frame_count(start), _frame_count(end)
     if first != previous_frame or last <= first:
@@ -124,6 +124,8 @@ def _plan(raw, section=None, *, allow_gaps=True):
         checked_assets[identifier] = checked
 
     checked_cuts = []
+    # Editor cuts can use the full soundtrack. A saved batch still uses its approved excerpt grid.
+    duration_limit = None if allow_gaps else 120 + 1 / FPS
     previous_frame = 0
     for cut in cuts:
         if not isinstance(cut, dict) or "file" not in cut:
@@ -134,7 +136,7 @@ def _plan(raw, section=None, *, allow_gaps=True):
                 raise ValueError("A saved batch cut needs footage at each approved cut.")
         elif not isinstance(file, str) or file not in checked_assets or "fingerprint" not in checked_assets[file]:
             raise ValueError("A project cut refers to footage outside the saved edit.")
-        start, end, previous_frame = _cut_bounds(cut, previous_frame, 120 + 1 / FPS)
+        start, end, previous_frame = _cut_bounds(cut, previous_frame, duration_limit)
         source = _number(cut.get("source_start"), "cut source start")
         if file is None and source != 0:
             raise ValueError("A timeline gap must start at zero in its source.")
@@ -476,19 +478,22 @@ def save_project(path: Path, draft: dict, project_batch=None, *, project_version
     data = json.dumps(document, allow_nan=False).encode("utf-8")
     if len(data) > _MAX_BYTES:
         raise ValueError("This project file is too large.")
+    _replace_file(root / path.name, data)
 
+
+def _replace_file(path, data):
     staging = None
     try:
-        with NamedTemporaryFile(dir=root, prefix=".auto-content-", suffix=".tmp", delete=False) as file:
+        with NamedTemporaryFile(dir=path.parent, prefix=".auto-content-", suffix=".tmp", delete=False) as file:
             staging = Path(file.name)
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(staging, root / path.name)
+        os.replace(staging, path)
     except BaseException as error:
         if staging is not None:
             try:
                 staging.unlink(missing_ok=True)
             except OSError as cleanup:
-                error.add_note(f"Could not clean up the staged project file: {cleanup}")
+                error.add_note(f"Could not clean up the staged file: {cleanup}")
         raise

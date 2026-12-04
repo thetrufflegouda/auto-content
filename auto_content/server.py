@@ -8,14 +8,15 @@ import re
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,25 +29,39 @@ from .batch_store import (
 )
 from .caption_style import caption_text_patch, font_family, word_style_override
 from .clip_remux import CLIP_WINDOW_DURATION, CLIP_WINDOW_STEP
+from .draft_media import (
+    draft_analysis_result, media_fingerprint, require_footage_signatures, restore_plan_assets, unchanged_plan_assets,
+)
 from .draft_store import (
     DraftConflict, clear_draft, draft_paths, editor_fields, expect_revision, public_draft, read_draft, repeated_write,
     store_draft,
 )
 from .export_destination import ExportDestination
-from .render import DEFAULT_LINE_SPACING, FPS, _frame_count
+from .render import DEFAULT_LINE_SPACING, FPS, _DIMENSIONS, _frame_count
 from .fonts import caption_font_scale, installed_families
 from .footage_style import cut_footage_look, footage_look
-from .lyric_group_store import add_lyric_group, initialize_lyric_groups, read_lyric_groups, restore_lyric_groups
-from .version_store import (
-    inactive_drafts, initialize_versions, read_versions, store_versions, swap_section_draft, version_name,
+from .lyric_group_store import (
+    add_lyric_group, delete_lyric_group, initialize_lyric_groups, read_lyric_group, read_lyric_groups, restore_lyric_groups,
 )
-from .worker import MAX_BIN_ROOTS, _media_signature, model_ready
+from .media_cache import MediaCache
+from .media_tools import media_program
+from .project_batch import capture_export_folder, fit_saved_cuts, next_section_export, section_words
+from .version_store import (
+    inactive_drafts, initialize_versions, project_section_drafts, read_versions, reconcile_section_drafts,
+    remove_section_drafts, section_updates, share_section_updates, store_versions, swap_section_draft,
+    version_name, without_word_overrides,
+)
+from .worker import AUDIO_SUFFIXES, MAX_BIN_ROOTS, VIDEO_SUFFIXES, _local_path, _media_signature, _thumbnail, model_ready
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent / "web"
-_DEFAULT_SKIN = "blue"
-_SKIN_CHOICES = {"original", "olive", "blue", "graphite"}
+_DEFAULT_SKIN = "paper"
+_SKIN_CHOICES = {_DEFAULT_SKIN, "console", "original", "olive", "blue", "graphite"}
+_ORIGINAL_PREVIEW_PROFILE = 1  # Change when the browser compatibility rules change.
+_SONG_ANALYSIS_REVISION = 2  # Beat timestamps now follow the attack within the tracked beat.
+# A browser PNG can exceed the uncompressed RGBA size slightly.
+_MAX_CAPTION_PNG_BYTES = 10 * 1024 * 1024
 _PLAYBACK_STAGES = {
     "song": ("audio.m4a", "audioUrl", "/audio"),
     "clip": ("clip.mp4", "previewUrl", "/clip"),
@@ -129,6 +144,13 @@ def _settings_base(body, inherited=None):
     return {} if snapshot else inherited
 
 
+def _export_preview_captions(body):
+    value = body.get("previewCaptions", False)
+    if type(value) is not bool:
+        raise ValueError("Specify whether to export lyrics from the preview.")
+    return value
+
+
 def _time(value, label, *, positive=False):
     if type(value) in (int, float):
         try:
@@ -148,17 +170,10 @@ def _version_shots(draft):
     bounds, cuts = draft["range"], plan["cuts"]
     if bounds is None:
         return [(cut["start"], cut["file"]) for cut in cuts]
-    shift = _frame_count(bounds["start"] - plan["cutStart"])
-    frames = max(1, _frame_count(bounds["end"] - bounds["start"]))
-    shots = []
-    if shift < 0 and (cuts[0]["source_start"] < -shift / FPS or -shift >= frames):
-        shots.append((0, cuts[0]["file"]))
-    for cut in cuts:
-        start = max(0, _frame_count(cut["start"]) - shift)
-        end = min(frames, _frame_count(cut["end"]) - shift)
-        if start < end:
-            shots.append((start / FPS if shots else 0, cut["file"]))
-    return shots or [(0, cuts[-1]["file"])]
+    duration = bounds["end"] - bounds["start"]
+    if _frame_count(duration) < 1:
+        return []
+    return [(cut["start"], cut["file"]) for cut in fit_saved_cuts(plan, bounds["start"], duration)]
 
 
 def _timed_words(words, duration):
@@ -355,36 +370,51 @@ class _WindowsJob:
 
 
 class _WorkerProcess:
-    def __init__(self, request):
-        executable = Path(sys.executable)
-        if executable.name.lower() == "pythonw.exe":
-            executable = executable.with_name("python.exe")
-        args = ["--worker"] if getattr(sys, "frozen", False) else ["-u", "-m", "auto_content.worker"]
+    def __init__(self, request=None, *, command=None):
+        if command is None:
+            executable = Path(sys.executable)
+            if executable.name.lower() == "pythonw.exe":
+                executable = executable.with_name("python.exe")
+            args = ["--worker"] if getattr(sys, "frozen", False) else ["-u", "-m", "auto_content.worker"]
+            command = [str(executable), *args]
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._direct = request is None
         self.process = subprocess.Popen(
-            [str(executable), *args], cwd=PROJECT_DIR,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            command, cwd=PROJECT_DIR,
+            stdin=subprocess.PIPE if request is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             encoding="utf-8", errors="replace", close_fds=True,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             start_new_session=os.name != "nt",
         )
         self._job = None
         try:
-            if os.name == "nt":
+            if os.name == "nt" and not self._direct:
                 self._job = _WindowsJob(self.process)
-            self.process.stdin.write(json.dumps(request, allow_nan=False) + "\n")
-            self.process.stdin.close()
+            if request is not None:
+                self.process.stdin.write(json.dumps(request, allow_nan=False) + "\n")
+                self.process.stdin.close()
         except BaseException:
             if self._job is None and self.process.poll() is None:
                 self.process.kill()
             self.close()
             self.process.wait()
-            self.process.stdin.close()
+            if self.process.stdin is not None:
+                self.process.stdin.close()
             self.process.stdout.close()
             raise
 
     def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         if self._job is not None:
             self._job.close()
+        elif os.name == "nt" and self._direct:
+            if self.process.poll() is None:
+                self.process.kill()
         elif os.name != "nt":
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)
@@ -406,6 +436,11 @@ class _Job:
     worker: _WorkerProcess | None = None
     clip_key: tuple | None = None
     export_destination: ExportDestination | None = None
+    task: Future | None = None
+    stage_id: str | None = None
+    caption_stage: Path | None = None
+    pending_caption_frames: list[int] | None = None
+    preview_consumers: set[str | None] = field(default_factory=set)
 
     def public(self):
         payload = {"id": self.identifier, "status": self.status, "stage": self.stage}
@@ -436,6 +471,11 @@ class AppSession:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS templates (id TEXT PRIMARY KEY, name TEXT, settings TEXT)")
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS video_looks (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE, look TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS app_preferences (
                     id INTEGER PRIMARY KEY CHECK (id = 1), skin TEXT NOT NULL
                 )
@@ -461,17 +501,34 @@ class AppSession:
             initialize_batch_drafts(conn)
             initialize_versions(conn)
             initialize_lyric_groups(conn)
+            root = self.data_dir.parent
+            revision, recovery = read_draft(conn, root)
+            if recovery is not None:
+                versions = read_versions(conn, root)
+                repaired, changed = reconcile_section_drafts(recovery, versions)
+                if repaired is not recovery:
+                    store_draft(conn, root, revision, repaired)
+                if changed:
+                    store_versions(conn, root, versions)
         self._lock = threading.Lock()
         self._closed = False
         self._jobs = {}
         self._export_destinations = {}
+        self._batch_export_folders = {}
+        self._batch_sources = {}
+        self._batch_audio = {}
+        self._batch_preview_snapshots = {}
         self._clip_jobs = {}
+        self._song_jobs = {}
         self._model_setup_job = None
         self._thumbnails = {}
         self._thumbnail_ids = {}
-        self._thumbnail_tasks = {}
+        self._preview_scopes = {}
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="auto-content-media")
+        self._preview_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-content-preview")
+        self._render_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="auto-content-export")
         self._bin_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-content-bin")
+        self._media_cache = MediaCache(self.data_dir / "media-cache-v1")
 
     def _connect(self):
         return closing(sqlite3.connect(self.db_path))
@@ -514,7 +571,7 @@ class AppSession:
         with self._connect() as conn:
             return read_draft(conn, self.data_dir.parent)
 
-    def draft(self):
+    def draft(self, song_id=None, *, include_version=False):
         root = self.data_dir.parent
         with self._connect() as conn, conn:
             conn.execute("BEGIN")
@@ -522,8 +579,13 @@ class AppSession:
             result = public_draft(revision, draft)
             association = draft["section"] if draft is not None else None
             versions = read_versions(conn, root)
+            number = versions["active"]
             parked = [entry["draft"]["section"] for entry in versions.get("sectionDrafts", [])
-                      if entry["number"] == versions["active"]]
+                      if entry["number"] == number]
+            if include_version:
+                result["activeDraftName"] = versions.get("names", {}).get(str(number), f"Draft {number}")
+                result["projectSections"] = self._project_sections(conn, draft, versions)
+                result["hasParkedUnnamedEdit"] = None in parked
             archived = {}
             for reference in (association, *parked):
                 if reference is None or reference["id"] in archived:
@@ -538,7 +600,22 @@ class AppSession:
                 result["archivedSection"] = archived.pop(association["id"])
             if archived:
                 result["archivedSections"] = list(archived.values())
-            return result
+        if song_id and draft and self._same_draft_song(draft, song_id):
+            result["reusableSongId"] = song_id
+        return result
+
+    def _same_draft_song(self, draft, song_id):
+        if not draft["audio"] or not draft["audioFingerprint"]:
+            return False
+        try:
+            source = self._completed_song(song_id).sources
+            if (draft["audio"] != source["audio"] or
+                    draft["audioFingerprint"] != source["fingerprint"]):
+                return False
+            path = _local_path(draft["audio"])
+            return str(path) == source["audio"] and _media_signature(path) == tuple(source["audioSignature"])
+        except (OSError, ValueError, RuntimeError):
+            return False
 
     def save_project_file(self, path: Path, revision: int):
         from .project_file import save_project
@@ -591,6 +668,7 @@ class AppSession:
             current = clear_draft(conn, root, revision, _settings({}))
             store_versions(conn, root, {"active": 1, "inactive": []})
             restore_lyric_groups(conn, [])
+        self._clear_batch_sources()
         return current
 
     def open_project_file(self, path: Path, revision: int):
@@ -630,10 +708,24 @@ class AppSession:
                     section = restored_sections.get((plan["sectionId"], plan["sectionRevision"]))
                     if section is not None:
                         plan.update(sectionId=section["id"], sectionRevision=section["revision"])
+            draft, _ = reconcile_section_drafts(draft, versions)
             saved = store_draft(conn, root, revision, draft)
             store_versions(conn, root, versions)
             restore_lyric_groups(conn, lyric_groups)
-            return public_draft(*saved)
+        self._clear_batch_sources()
+        return public_draft(*saved)
+
+    def _clear_batch_sources(self):
+        with self._lock:
+            preview_scopes = tuple(self._preview_scopes)
+            unfinished_exports = [job.identifier for job in self._jobs.values() if job.pending_caption_frames is not None]
+            self._batch_sources.clear()
+            self._batch_audio.clear()
+            self._batch_preview_snapshots.clear()
+        for scope in preview_scopes:
+            self.cancel_preview_scope({"id": scope})
+        for identifier in unfinished_exports:
+            self.cancel_export_captions(identifier)
 
     def lyric_groups(self):
         with self._connect() as conn:
@@ -644,6 +736,30 @@ class AppSession:
             conn.execute("BEGIN IMMEDIATE")
             identifier = add_lyric_group(conn, body)
             return {"id": identifier, "groups": read_lyric_groups(conn)}
+
+    def delete_lyric_group(self, body):
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            delete_lyric_group(conn, body.get("id"))
+            return {"groups": read_lyric_groups(conn)}
+
+    def lyric_group_export_name(self, identifier):
+        from .lyric_group_file import lyric_filename
+
+        with self._connect() as conn:
+            return lyric_filename(read_lyric_group(conn, identifier)["name"])
+
+    def export_lyric_group_file(self, path, identifier, fallback_style=None):
+        from .lyric_group_file import save_lyric_file
+
+        with self._connect() as conn:
+            group = read_lyric_group(conn, identifier)
+        save_lyric_file(path, group, fallback_style)
+
+    def import_lyric_group_file(self, path):
+        from .lyric_group_file import read_lyric_file
+
+        return self.save_lyric_group(read_lyric_file(path))
 
     def _restore_project_section(self, conn, root, bundle):
         section = bundle["section"]
@@ -728,7 +844,7 @@ class AppSession:
             length = _time(cuts[-1].get("end"), "the draft cut plan length", positive=True)
         else:
             cut_start, length = section["start"], section["duration"]
-        if cut_start + length > source["sourceDuration"] + 1 / FPS or length > 120 + 1 / FPS:
+        if cut_start + length > source["sourceDuration"] + 1 / FPS or (section is not None and length > 120 + 1 / FPS):
             raise ValueError("Keep the draft cut plan inside the soundtrack.")
         checked = _timeline_cuts(cuts, length, source["footage"], allow_gaps=section is None)
         if section is not None and [(_frame_count(cut["start"]), _frame_count(cut["end"])) for cut in checked] != [
@@ -759,6 +875,7 @@ class AppSession:
         draft["settings"] = _settings(raw.get("settings", {}), {})
         previous_fingerprint = previous["audioFingerprint"] if previous else None
         fingerprint = previous_fingerprint
+        song_duration = None
         if "songId" in raw:
             if raw["songId"] is None:
                 fingerprint = None
@@ -767,6 +884,7 @@ class AppSession:
                 if draft["audio"].strip() != song.request["audio"]:
                     raise ValueError("The draft soundtrack field changed while its recording was being verified.")
                 fingerprint = song.sources["fingerprint"]
+                song_duration = song.sources.get("sourceDuration")
         elif previous_fingerprint is not None:
             draft["audio"] = previous["audio"]
         plan = previous["plan"] if previous else None
@@ -778,6 +896,7 @@ class AppSession:
         elif plan is not None and fingerprint != previous_fingerprint:
             raise ValueError("Keep the draft’s recording or start a separate edit before replacing its cut plan.")
         draft.update(audioFingerprint=fingerprint, plan=plan, writeId=write_id)
+        shared = section_updates(previous, draft)
         root = self.data_dir.parent
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -785,12 +904,18 @@ class AppSession:
             former = previous["section"] if previous else None
             target = draft["section"]["id"] if draft["section"] else None
             if former is not None and former["id"] != target:
-                # Loading a different recording also leaves the old named timeline available.
-                # The Delete action archives the saved section before deliberately detaching it.
-                if conn.execute("SELECT 1 FROM song_sections WHERE id = ? AND revision = ? AND archived = 0",
+                # Loading another recording parks the outgoing named timeline, including older project copies.
+                if conn.execute("SELECT 1 FROM song_sections WHERE id = ? AND revision = ?",
                                 (former["id"], former["revision"])).fetchone():
                     versions = read_versions(conn, root)
                     swap_section_draft(versions, target, previous, consume_incoming=False)
+                    store_versions(conn, root, versions)
+            elif shared and conn.execute(
+                "SELECT 1 FROM song_sections WHERE id = ? AND revision = ? AND fingerprint = ?",
+                (former["id"], former["revision"], fingerprint),
+            ).fetchone():
+                versions = read_versions(conn, root)
+                if share_section_updates(versions, previous, shared, song_duration=song_duration):
                     store_versions(conn, root, versions)
             return public_draft(*saved)
 
@@ -802,9 +927,23 @@ class AppSession:
         song = self._completed_song(body.get("songId"))
         if song.sources["fingerprint"] != draft["audioFingerprint"]:
             raise ValueError("Choose the original recording to reopen this draft’s cuts.")
-        request = {"draftPlan": draft["plan"], "audioSource": song.sources, "settings": draft["settings"]}
+        plan = draft["plan"]
+        if plan["cutStart"] + plan["cuts"][-1]["end"] > song.sources["sourceDuration"] + 1 / FPS:
+            raise ValueError("The saved timeline extends past the end of the soundtrack.")
+        request = {"draftPlan": plan, "audioSource": song.sources, "settings": draft["settings"]}
         if "footage" in body:
             request["replacementFootage"] = draft_paths(body["footage"])
+        elif self._same_draft_song(draft, song.identifier) and (assets := unchanged_plan_assets(plan)) is not None:
+            result = draft_analysis_result(plan, song.sources, assets)
+            sources = result.pop("sources")
+            identifier = uuid4().hex
+            with self._lock:
+                if self._closed:
+                    raise ValueError("The application is closing.")
+                result["footage"] = self._footage_thumbnails(result["footage"], sources)
+                self._jobs[identifier] = _Job(identifier, "analyze", request, status="done", stage="Complete",
+                                              result=result, sources=sources)
+            return {"id": identifier}
         return self._enqueue("analyze", request)
 
     def versions(self):
@@ -841,45 +980,13 @@ class AppSession:
                 })
         return footage
 
-    def prepare_version(self, body):
-        revision, draft = self._read_draft()
-        expect_revision(body.get("revision"), revision)
-        bounds = draft["range"] if draft else None
-        if not bounds or not bounds["inPlaced"] or not bounds["outPlaced"]:
-            raise ValueError("Open a soundtrack and place In and Out before creating a draft.")
-        song = self._completed_song(body.get("songId"))
-        source = song.sources
-        if not draft["audioFingerprint"] or source["fingerprint"] != draft["audioFingerprint"]:
-            raise ValueError("Open the original soundtrack before creating a draft.")
-        paths = list(dict.fromkeys(path.strip() for path in draft_paths(body.get("footage"))))
-        if not 1 <= len(paths) <= MAX_BIN_ROOTS:
-            raise ValueError(f"Choose between 1 and {MAX_BIN_ROOTS} footage files or folders.")
-        start, duration = bounds["start"], bounds["end"] - bounds["start"]
-        request = {
-            "audio": draft["audio"], "footage": paths, "start": start, "duration": duration,
-            "settings": {**draft["settings"], "captions": "off", "seed": uuid4().int},
-            "versionRevision": revision, "versionFingerprint": draft["audioFingerprint"],
-        }
-        if "rhythm" in source:
-            request["rhythmSource"] = {"fingerprint": source["fingerprint"], "rhythm": source["rhythm"]}
-        shots = _version_shots(draft)
-        if shots:
-            request["versionCutStarts"] = [start for start, _ in shots]
-        return self._enqueue("analyze", request)
-
     def create_version(self, body):
-        revision, draft = self._read_draft()
-        expect_revision(body.get("revision"), revision)
-        analysis = self._completed_analysis(body.get("analysisId"))
-        if draft is None or analysis.request.get("versionRevision") != revision:
-            raise ValueError("Create the new footage timeline from the current draft.")
-        result = analysis.result
-        footage = analysis.request["footage"]
-        _, plan = self._draft_plan({
-            "id": analysis.identifier, "cuts": result["cuts"], "cutStart": result["start"], "footage": footage,
-        }, None, draft["audioFingerprint"])
-        version = {**draft, "footage": footage, "plan": plan, "playhead": draft["range"]["start"], "writeId": None}
-        return self._activate_version(revision, new_draft=version)
+        paths = list(dict.fromkeys(path.strip() for path in draft_paths(body.get("footage", []))))
+        if len(paths) > MAX_BIN_ROOTS:
+            raise ValueError(f"Choose up to {MAX_BIN_ROOTS} footage files or folders at a time.")
+        name = body.get("name")
+        return self._activate_version(body.get("revision"), new_footage=paths,
+                                      new_name=version_name(name) if name is not None and name != "" else None)
 
     def open_version(self, body):
         number = body.get("version")
@@ -940,7 +1047,19 @@ class AppSession:
             store_versions(conn, root, versions)
         return {"active": versions["active"], "revision": revision}
 
-    def _activate_version(self, revision, *, number=None, new_draft=None):
+    def _new_version_sections(self, conn, draft, versions, footage):
+        fingerprint = draft["audioFingerprint"]
+        sections = {}
+        for identifier, shared in project_section_drafts(draft, versions, fingerprint).items():
+            section = self._section_record(conn, identifier, include_archived=True)
+            if section is None or section["fingerprint"] != fingerprint or (section["archived"] and shared is None):
+                continue
+            starting = self._initial_section_draft(section, draft, shared)
+            target = {"id": identifier, "revision": section["revision"]}
+            sections[identifier] = self._bind_section({**starting, "footage": footage}, target)
+        return sections
+
+    def _activate_version(self, revision, *, number=None, new_draft=None, new_footage=None, new_name=None):
         root = self.data_dir.parent
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -952,9 +1071,26 @@ class AppSession:
             active = saved["active"]
             if active == number:
                 return {"active": active, "revision": current}
+            draft, _ = reconcile_section_drafts(draft, saved)
             inactive = {row["number"]: row["draft"] for row in saved["inactive"]}
+            new_sections = {}
+            if new_footage is not None:
+                bounds = draft["range"]
+                if not draft["audioFingerprint"] or not bounds or not bounds["inPlaced"] or not bounds["outPlaced"]:
+                    raise ValueError("Open a soundtrack and place In and Out before creating a draft.")
+                new_sections = self._new_version_sections(conn, draft, saved, new_footage)
+                current_section = draft["section"]["id"] if draft["section"] else None
+                new_draft = new_sections.pop(current_section, None)
+                if new_draft is None:
+                    new_draft = {**draft, "footage": new_footage, "plan": None, "playhead": bounds["start"],
+                                 "lyrics": without_word_overrides(draft["lyrics"])}
             if new_draft is not None:
                 number = max(active, max(inactive, default=0)) + 1
+                if new_name is not None:
+                    saved.setdefault("names", {})[str(number)] = new_name
+                if new_footage is not None:
+                    parked = saved.setdefault("sectionDrafts", [])
+                    parked.extend({"number": number, "draft": timeline} for timeline in new_sections.values())
             else:
                 new_draft = inactive.pop(number, None)
                 if new_draft is None:
@@ -965,6 +1101,292 @@ class AppSession:
                 {"number": key, "draft": value} for key, value in inactive.items()
             ]})
             return {"active": number, "revision": new_revision}
+
+    def _project_timelines(self):
+        root = self.data_dir.parent
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN")
+            revision, active = read_draft(conn, root)
+            versions = read_versions(conn, root)
+            drafts = {entry["number"]: entry["draft"] for entry in versions["inactive"]}
+            drafts[versions["active"]] = active
+            parked = versions.get("sectionDrafts", [])
+            section_ids = set(versions.get("retainedSections", []))
+            for draft in [*drafts.values(), *(entry["draft"] for entry in parked)]:
+                if draft and draft["section"]:
+                    section_ids.add(draft["section"]["id"])
+            sections = {
+                key: self._section_record(conn, key, include_archived=True)
+                for key in section_ids
+            }
+
+        audio_ids = {section["fingerprint"] for section in sections.values() if section is not None}
+        originals = {fingerprint: project_section_drafts(active, versions, fingerprint) for fingerprint in audio_ids}
+        timelines = {}
+        for entry in parked:
+            draft = entry["draft"]
+            if draft["section"]:
+                timelines.setdefault(entry["number"], {})[draft["section"]["id"]] = draft
+        result = []
+        for number, draft in sorted(drafts.items()):
+            name = versions.get("names", {}).get(str(number), f"Draft {number}")
+            rows = timelines.get(number, {})
+            if draft and draft["section"]:
+                rows[draft["section"]["id"]] = draft
+            fingerprints = {snapshot["audioFingerprint"] for snapshot in rows.values()}
+            if draft:
+                fingerprints.add(draft["audioFingerprint"])
+            for key, section in sections.items():
+                if key not in rows and section and not section["archived"] and section["fingerprint"] in fingerprints:
+                    rows[key] = self._initial_section_draft(section, draft, originals[section["fingerprint"]].get(key))
+            if not rows and draft and draft["range"] and draft["range"]["inPlaced"] and draft["range"]["outPlaced"]:
+                rows[None] = draft
+            ordered = sorted(
+                ((key, sections[key]["name"] if sections.get(key) else "Current edit", snapshot)
+                 for key, snapshot in rows.items() if snapshot["range"] is not None),
+                key=lambda row: (row[2]["range"]["start"], row[1].casefold(), row[0] or ""),
+            )
+            result.append((number, name, ordered))
+        return revision, result
+
+    def project_batch(self, *, open_preview=False):
+        revision, drafts = self._project_timelines()
+        catalog = {"revision": revision, "drafts": [
+            {"number": number, "name": name, "sections": [
+                {"id": key, "name": label, "start": snapshot["range"]["start"], "end": snapshot["range"]["end"],
+                 "hasFootage": any(identifier is not None for _, identifier in _version_shots(snapshot))}
+                for key, label, snapshot in sections
+            ]} for number, name, sections in drafts
+        ]}
+        if open_preview:
+            scope = self.open_preview_scope()
+            with self._lock:
+                self._batch_preview_snapshots[scope] = revision, {
+                    (number, key): draft for number, _, rows in drafts for key, _, draft in rows
+                }
+                if len(self._batch_preview_snapshots) > 16:
+                    self._batch_preview_snapshots.pop(next(iter(self._batch_preview_snapshots)))
+            catalog["previewScope"] = scope
+        return catalog
+
+    def close_preview(self, body):
+        result = self.cancel_preview_scope(body)
+        if isinstance(body.get("id"), str):
+            with self._lock:
+                self._batch_preview_snapshots.pop(body["id"], None)
+        return result
+
+    @staticmethod
+    def _project_render_request(snapshot, *, require_complete=True):
+        bounds = snapshot["range"]
+        if not bounds["inPlaced"] or not bounds["outPlaced"]:
+            raise ValueError("Place In and Out in this section before previewing or exporting it.")
+        if not snapshot["audio"] or not snapshot["audioFingerprint"]:
+            raise ValueError("Reopen the original soundtrack for this section.")
+        start, end = bounds["start"], bounds["end"]
+        duration = end - start
+        plan = snapshot["plan"]
+        assets = plan["assets"] if plan is not None else {}
+        cuts = _timeline_cuts(fit_saved_cuts(plan, start, duration), duration, {key: key for key in assets})
+        settings = _settings(snapshot["settings"], {})
+        words = [] if settings["captions"] == "off" else _timed_words(
+            section_words(snapshot, start, end, require_complete=require_complete), duration,
+        )
+        return {"audio": snapshot["audio"], "fingerprint": snapshot["audioFingerprint"],
+                "start": start, "duration": duration, "cuts": cuts, "words": words, "settings": settings,
+                "projectAssets": assets}
+
+    def _project_timeline(self, body):
+        version, section_id = body.get("version"), body.get("sectionId")
+        if type(version) is not int or (section_id is not None and not isinstance(section_id, str)):
+            raise ValueError("Choose a section in this project.")
+        if (scope := body.get("previewScope")) is not None:
+            with self._lock:
+                active = self._batch_preview_snapshots.get(scope) if isinstance(scope, str) else None
+            if active is None:
+                raise ValueError("This preview was closed. Open Batch Export again.")
+            revision, snapshots = active
+            expect_revision(body.get("revision"), revision)
+            snapshot = snapshots.get((version, section_id))
+        else:
+            revision, drafts = self._project_timelines()
+            expect_revision(body.get("revision"), revision)
+            snapshot = next((item for number, _, rows in drafts if number == version
+                             for key, _, item in rows if key == section_id), None)
+        if snapshot is None:
+            raise ValueError("That project section is unavailable.")
+        return snapshot
+
+    @staticmethod
+    def _batch_song_request(snapshot):
+        return {"audio": snapshot["audio"], "expectedFingerprint": snapshot["audioFingerprint"],
+                "draftRecording": True}
+
+    def project_batch_audio(self, body):
+        return self._enqueue("song", self._batch_song_request(self._project_timeline(body)),
+                             preview_scope=body.get("previewScope"))
+
+    def project_batch_timeline(self, body):
+        snapshot = self._project_timeline(body)
+        request = self._project_render_request(snapshot, require_complete=False)
+        song = self._cached_song(self._batch_song_request(snapshot))
+        audio_url = song.result["audioUrl"] if song else self._batch_audio_url(request["audio"], request["fingerprint"])
+        assets = request["projectAssets"]
+        analysis_id = None
+        used = {cut["file"] for cut in request["cuts"] if cut["file"] is not None}
+        if used:
+            analysis_id = uuid4().hex
+            project_assets = {key: assets[key] for key in used}
+            source = {"footage": {key: value["path"] for key, value in project_assets.items()},
+                      "footageSignatures": {key: value["signature"] for key, value in project_assets.items()},
+                      "projectAssets": project_assets}
+            footage = [item for item in snapshot["plan"]["footage"] if item["id"] in used]
+            with self._lock:
+                self._batch_sources[analysis_id] = _Job(analysis_id, "batch-preview", {}, status="done",
+                                                       result={"footage": footage}, sources=source)
+                if len(self._batch_sources) > 128:
+                    self._batch_sources.pop(next(iter(self._batch_sources)))
+        return {key: request[key] for key in ("start", "duration", "cuts", "words", "settings")} | {
+            "analysisId": analysis_id, "audioUrl": audio_url,
+        }
+
+    def project_batch_filmstrip(self, body):
+        snapshot = self._project_timeline(body)
+        request = self._project_render_request(snapshot, require_complete=False)
+        catalogue = {item["id"]: item for item in (snapshot["plan"] or {}).get("footage", ())}
+        assets = request["projectAssets"]
+        cuts = request["cuts"]
+        length = _frame_count(request["duration"])
+        count = min(5, length)
+        frames = []
+        available = {}
+        index = 0
+        for position in range(count):
+            frame = ((2 * position + 1) * length) // (2 * count)
+            time = frame / FPS
+            while time >= cuts[index]["end"] - 1e-9 and index < len(cuts) - 1:
+                index += 1
+            cut = cuts[index]
+            thumbnail = None
+            if (key := cut["file"]) is not None:
+                if key not in available:
+                    try:
+                        available[key] = restore_plan_assets({key: assets[key]}, [cut])[key]
+                    except ValueError:
+                        available[key] = None
+                if (asset := available[key]) is not None:
+                    duration = catalogue[key]["duration"]
+                    source_time = min(cut["source_start"] + max(0, time - cut["start"]), max(0, duration - .5 / FPS))
+                    with self._lock:
+                        thumbnail = self._thumbnail_url(asset["path"], asset["signature"], duration,
+                                                        source_time=round(source_time, 6))
+            frames.append({"time": time, "thumbnailUrl": thumbnail, "footageLook": cut.get("footageLook")})
+        return {key: request[key] for key in ("duration", "words", "settings")} | {"frames": frames}
+
+    def _batch_audio_url(self, path, expected_fingerprint):
+        try:
+            source = _local_path(path)
+            if not source.is_file() or source.suffix.lower() not in AUDIO_SUFFIXES | VIDEO_SUFFIXES:
+                raise ValueError
+            signature = _media_signature(source)
+        except (OSError, ValueError) as error:
+            raise ValueError("Reopen the original soundtrack for this section.") from error
+        with self._lock:
+            for identifier, (previous, fingerprint, verified_signature, _) in self._batch_audio.items():
+                if (source, expected_fingerprint, signature) == (previous, fingerprint, verified_signature):
+                    return f"/batch-audio/{identifier}"
+            identifier = uuid4().hex
+            self._batch_audio[identifier] = source, expected_fingerprint, signature, False
+            if len(self._batch_audio) > 64:
+                self._batch_audio.pop(next(iter(self._batch_audio)))
+        return f"/batch-audio/{identifier}"
+
+    def batch_audio_source(self, identifier):
+        with self._lock:
+            entry = self._batch_audio.get(identifier)
+        if entry is None:
+            return None
+        path, fingerprint, signature, verified = entry
+        try:
+            if _local_path(str(path)) != path or _media_signature(path) != signature:
+                return None
+            if not verified:
+                actual, _ = media_fingerprint(path, changed="The soundtrack changed.", expected_signature=signature)
+                if actual != fingerprint:
+                    return None
+                with self._lock:
+                    if identifier not in self._batch_audio:
+                        return None
+                    self._batch_audio[identifier] = path, fingerprint, signature, True
+        except (OSError, ValueError):
+            return None
+        return path, signature
+
+    def direct_clip_signature(self, identifier):
+        with self._lock:
+            job = self._jobs.get(identifier)
+            if job and job.result and job.result.get("previewMode") == "direct":
+                return tuple(job.request["sourceSignature"])
+        return None
+
+    def register_batch_export_folder(self, path, project_name="Untitled"):
+        folder = capture_export_folder(path)
+        with self._lock:
+            if self._closed:
+                raise ValueError("The application is closing.")
+            token = uuid4().hex
+            self._batch_export_folders[token] = (*folder, project_name)
+            return token
+
+    def export_project_batch(self, body):
+        preview_captions = _export_preview_captions(body)
+        revision, drafts = self._project_timelines()
+        expect_revision(body.get("revision"), revision)
+        if "selected" in body:
+            selection = body["selected"]
+            if not isinstance(selection, list) or not selection or any(
+                not isinstance(row, dict) or type(row.get("version")) is not int or
+                "sectionId" not in row or (row["sectionId"] is not None and not isinstance(row["sectionId"], str))
+                for row in selection
+            ):
+                raise ValueError("Select one or more sections to export.")
+            selected = {(row["version"], row["sectionId"]) for row in selection}
+            available = {(number, key) for number, _, rows in drafts for key, _, _ in rows}
+            if not selected <= available:
+                raise ValueError("A selected section is unavailable. Reopen Batch Export and select it again.")
+            drafts = [(number, name, [row for row in rows if (number, row[0]) in selected])
+                      for number, name, rows in drafts]
+        if not any(rows for _, _, rows in drafts):
+            raise ValueError("Save at least one song section or mark an excerpt before exporting.")
+        token = body.get("destination")
+        with self._lock:
+            directory = self._batch_export_folders.pop(token, None) if isinstance(token, str) else None
+        if directory is None:
+            raise ValueError("Choose a folder for the batch export again.")
+        folder, identity, project_name = directory
+        # Preserve existing outputs and avoid case-only collisions even across platforms.
+        try:
+            reserved = {item.name.casefold() for item in folder.iterdir()}
+        except OSError as error:
+            raise ValueError("The export folder is unavailable. Choose it again.") from error
+        jobs = []
+        for number, draft_name, rows in drafts:
+            for key, label, snapshot in rows:
+                row = {"version": number, "sectionId": key}
+                try:
+                    request = {**self._project_render_request(snapshot), "previewOnly": False}
+                    destination = next_section_export(folder, identity, project_name, draft_name, label, reserved)
+                    source_paths = (asset["path"] for asset in request["projectAssets"].values())
+                    destination.protect_sources((request["audio"], *source_paths))
+                    row.update(self._enqueue("render", request, export_destination=destination,
+                                             preview_captions=preview_captions))
+                    row["fileName"] = destination.path.name
+                except ValueError as error:
+                    row["error"] = str(error)
+                except OSError:
+                    row["error"] = "Could not use the chosen export folder or a linked source."
+                jobs.append(row)
+        return {"jobs": jobs}
 
     def _batch_section(self, body):
         revision = body.get("sectionRevision")
@@ -1054,6 +1476,25 @@ class AppSession:
                              (name.strip(), json.dumps(values), identifier))
         return {"templates": self.templates()}
 
+    def video_looks(self):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, name, look FROM video_looks ORDER BY name_key")
+            return [{"id": identifier, "name": name, "look": footage_look(json.loads(look))}
+                    for identifier, name, look in rows]
+
+    def save_video_look(self, body):
+        name = body.get("name")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120 or "\x00" in name:
+            raise ValueError("Give the video look a name between 1 and 120 characters.")
+        name = name.strip()
+        look = footage_look(body.get("look"))
+        with self._connect() as conn, conn:
+            conn.execute("""
+                INSERT INTO video_looks (id, name, name_key, look) VALUES (?, ?, ?, ?)
+                ON CONFLICT(name_key) DO UPDATE SET name = excluded.name, look = excluded.look
+            """, (uuid4().hex, name, name.casefold(), json.dumps(look)))
+        return {"videoLooks": self.video_looks()}
+
     def sections(self):
         with self._connect() as conn:
             rows = conn.execute("""
@@ -1062,6 +1503,20 @@ class AppSession:
                 ORDER BY name COLLATE NOCASE, id
             """)
             return [self._section_summary(row) for row in rows]
+
+    def _project_sections(self, conn, active, versions):
+        references = {snapshot["section"]["id"]: snapshot["section"]["revision"]
+                      for snapshot in [*inactive_drafts(versions), active] if snapshot and snapshot["section"]}
+        identifiers = dict.fromkeys([*references, *versions.get("retainedSections", [])])
+        sections = []
+        for identifier in identifiers:
+            row = conn.execute("""
+                SELECT id, name, audio_path, start, duration, settings, revision, archived
+                FROM song_sections WHERE id = ?
+            """, (identifier,)).fetchone()
+            if row is not None and (references[identifier] == row[6] if identifier in references else not row[7]):
+                sections.append(self._section_summary(row[:-1]))
+        return sorted(sections, key=lambda section: (section["name"].casefold(), section["id"]))
 
     def activate_section(self, body):
         identifier = body.get("id")
@@ -1084,6 +1539,7 @@ class AppSession:
                 return {"restored": False, "revision": revision}
 
             versions = read_versions(conn, root)
+            outgoing, _ = reconcile_section_drafts(outgoing, versions)
             same_section = previous is not None and previous["id"] == identifier
             incoming = swap_section_draft(versions, identifier, None if same_section else outgoing)
             if same_section:
@@ -1091,10 +1547,11 @@ class AppSession:
             if incoming is None:
                 if section is None:
                     incoming = outgoing
-                elif section["archived"]:
-                    raise ValueError("That archived section has no timeline in the current version.")
                 else:
-                    incoming = self._initial_section_draft(section, outgoing)
+                    shared = project_section_drafts(outgoing, versions, section["fingerprint"]).get(identifier)
+                    if section["archived"] and shared is None:
+                        raise ValueError("That archived section has no timeline in the current version.")
+                    incoming = self._initial_section_draft(section, outgoing, shared)
             if section and incoming["audioFingerprint"] != section["fingerprint"]:
                 raise ValueError("The section timeline belongs to a different soundtrack.")
             updated = self._bind_section(incoming, target)
@@ -1103,20 +1560,26 @@ class AppSession:
         return {"restored": True, "revision": saved_revision}
 
     @staticmethod
-    def _initial_section_draft(section, previous):
+    def _initial_section_draft(section, previous, shared=None):
         start = section["start"]
         end = start + section["duration"]
         words = [{**word, "start": start + word["start"], "end": start + word["end"]}
                  for word in section["words"]]
         existing = previous or {}
+        same_recording = existing.get("audioFingerprint") == section["fingerprint"]
         retained = {key: existing[key] for key in ("vocal", "lyricsMode", "lyricsScope", "lyricsText")
-                    if existing.get("audioFingerprint") == section["fingerprint"] and key in existing}
+                    if same_recording and key in existing}
+        audio = (existing.get("audio") if same_recording else (shared or {}).get("audio")) or section["audioPath"]
         draft = editor_fields({
-            **retained, "audio": section["audioPath"], "footage": existing.get("footage", []),
+            **retained, "audio": audio, "footage": existing.get("footage", []),
             "range": {"start": start, "end": end, "inPlaced": True, "outPlaced": True},
-            "playhead": start, "lyrics": words, "lyricsCurrent": True,
+            "playhead": start, "lyrics": without_word_overrides(words), "lyricsCurrent": True,
             "lyricsCoverage": {"start": start, "end": end},
         })
+        if shared is not None:
+            draft.update(range=shared["range"], playhead=shared["range"]["start"],
+                         lyrics=without_word_overrides(shared["lyrics"]), lyricsCurrent=shared["lyricsCurrent"],
+                         lyricsCoverage=shared["lyricsCoverage"])
         return {**draft, "audioFingerprint": section["fingerprint"], "settings": section["settings"], "plan": None}
 
     @staticmethod
@@ -1140,6 +1603,8 @@ class AppSession:
             raise ValueError("Choose a saved song section.")
         if type(revision) is not int or revision < 1:
             raise ValueError("The saved section revision must be a positive whole number.")
+        if "draftRevision" in body:
+            return self._delete_project_section(identifier, revision, body["draftRevision"])
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT revision FROM song_sections WHERE id = ?", (identifier,)).fetchone()
@@ -1150,6 +1615,23 @@ class AppSession:
             conn.execute("UPDATE song_sections SET archived = 1 WHERE id = ? AND archived = 0", (identifier,))
         return {"sections": self.sections()}
 
+    def _delete_project_section(self, identifier, section_revision, draft_revision):
+        root = self.data_dir.parent
+        with self._connect() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            revision, active = read_draft(conn, root)
+            expect_revision(draft_revision, revision)
+            versions = read_versions(conn, root)
+            section = next((section for section in self._project_sections(conn, active, versions)
+                            if section["id"] == identifier), None)
+            if active is None or section is None:
+                raise ValueError("That song section does not belong to this project.")
+            _check_section_revision(section_revision, section["revision"])
+            active = remove_section_drafts(versions, active, identifier)
+            saved_revision, _ = store_draft(conn, root, revision, {**active, "writeId": None})
+            store_versions(conn, root, versions)
+        return {"draftRevision": saved_revision}
+
     def rename_section(self, body):
         identifier, revision = body.get("id"), body.get("revision")
         if not isinstance(identifier, str) or not identifier:
@@ -1158,10 +1640,19 @@ class AppSession:
             raise ValueError("The saved section revision must be a positive whole number.")
         previous_name = _section_name(body.get("previousName"))
         name = _section_name(body.get("name"))
+        editor = "draftRevision" in body
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if editor:
+                root = self.data_dir.parent
+                current, active = read_draft(conn, root)
+                expect_revision(body["draftRevision"], current)
+                versions = read_versions(conn, root)
+                if not any(section["id"] == identifier for section in self._project_sections(conn, active, versions)):
+                    raise ValueError("That song section does not belong to this project.")
             row = conn.execute(
-                "SELECT name, revision FROM song_sections WHERE id = ? AND archived = 0", (identifier,),
+                "SELECT name, revision FROM song_sections WHERE id = ? AND (archived = 0 OR ?)",
+                (identifier, editor),
             ).fetchone()
             if row is None:
                 raise ValueError("That saved song section is unavailable.")
@@ -1172,6 +1663,8 @@ class AppSession:
                     raise _SectionConflict("The saved song section was renamed. Reopen it to use the current name.")
                 # Timing revisions identify the cut grid, lyrics, and style used by drafts.
                 conn.execute("UPDATE song_sections SET name = ? WHERE id = ?", (name, identifier))
+            if editor:
+                return {"sections": self._project_sections(conn, active, versions)}
         return {"sections": self.sections()}
 
     def _section(self, identifier):
@@ -1200,25 +1693,29 @@ class AppSession:
             result["archived"] = bool(archived)
         return result
 
-    def _preserve_inactive_version_section(self, conn, identifier, revision):
+    def _preserve_previous_section(self, conn, identifier, revision, versions, *, rebind_drafts):
         root = self.data_dir.parent
-        versions = read_versions(conn, root)
         previous = {"id": identifier, "revision": revision}
         drafts = [draft for draft in inactive_drafts(versions) if draft["section"] == previous]
-        if not drafts:
-            return
-
-        section = self._section_record(conn, identifier)
+        if not drafts and not rebind_drafts:
+            return False
         _, board = read_batch_snapshot(conn, root, identifier, revision)
+        if rebind_drafts and board is None:
+            return False
+        section = self._section_record(conn, identifier)
         preserved = self._restore_project_section(conn, root, {
             "section": {**section, "id": uuid4().hex}, "draft": board, "archived": True,
         })
+        if rebind_drafts:
+            # Keep the old approved grid for legacy batch data without separating live draft sections.
+            versions.setdefault("retainedSections", []).append(preserved["id"])
+            return True
         for draft in drafts:
             draft["section"] = preserved
             plan = draft["plan"]
             if plan is not None and (plan["sectionId"], plan["sectionRevision"]) == (identifier, revision):
                 plan.update(sectionId=preserved["id"], sectionRevision=preserved["revision"])
-        store_versions(conn, root, versions)
+        return True
 
     def _completed_analysis(self, identifier):
         with self._lock:
@@ -1226,6 +1723,14 @@ class AppSession:
             if job is None or job.operation != "analyze" or job.status != "done":
                 raise ValueError("Analyze the soundtrack and footage first.")
             return job
+
+    def _completed_clip_source(self, identifier):
+        if isinstance(identifier, str):
+            with self._lock:
+                timeline = self._batch_sources.get(identifier)
+            if timeline is not None:
+                return timeline
+        return self._completed_analysis(identifier)
 
     def _section_excerpt(self, body, analysis):
         if "songId" not in body:
@@ -1276,6 +1781,7 @@ class AppSession:
         root = self.data_dir.parent
         with self._connect() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            editor = None
             if "draftRevision" in body:
                 current, editor = read_draft(conn, root)
                 expect_revision(body["draftRevision"], current)
@@ -1289,10 +1795,12 @@ class AppSession:
             if identifier is not None:
                 if not isinstance(identifier, str):
                     raise ValueError("Choose a saved song section to update.")
+                if editor and (editor["section"] is None or editor["section"]["id"] != identifier):
+                    raise DraftConflict("Open the song section before saving its current edit.")
                 existing = conn.execute(
                     "SELECT fingerprint, start, duration, revision, settings, beats, cuts FROM song_sections "
-                    "WHERE id = ? AND archived = 0",
-                    (identifier,),
+                    "WHERE id = ? AND (archived = 0 OR ?)",
+                    (identifier, editor is not None),
                 ).fetchone()
                 if existing is None:
                     raise ValueError("That saved song section is unavailable.")
@@ -1329,6 +1837,9 @@ class AppSession:
                 cuts = [{"start": first, "end": last} for first, last in zip(starts, ends)]
             values = (name, source["audio"], json.dumps(settings), json.dumps(beats),
                       json.dumps(words), json.dumps(cuts))
+            versions = None
+            versions_changed = False
+            rebind_drafts = False
             if existing is None:
                 identifier = uuid4().hex
                 conn.execute("""
@@ -1336,7 +1847,10 @@ class AppSession:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (identifier, fingerprint, start, duration, *values))
             else:
-                self._preserve_inactive_version_section(conn, identifier, old_revision)
+                rebind_drafts = bool(editor and editor["section"] == {"id": identifier, "revision": old_revision})
+                versions = read_versions(conn, root)
+                versions_changed = self._preserve_previous_section(conn, identifier, old_revision, versions,
+                                                                   rebind_drafts=rebind_drafts)
                 conn.execute("""
                     UPDATE song_sections SET start = ?, duration = ?, name = ?, audio_path = ?, settings = ?,
                         beats = ?, words = ?, cuts = ?, revision = revision + 1
@@ -1345,14 +1859,23 @@ class AppSession:
             if "draftRevision" in body:
                 previous = editor["section"]
                 if previous is not None and previous["id"] != identifier:
-                    versions = read_versions(conn, root)
+                    if versions is None:
+                        versions = read_versions(conn, root)
                     swap_section_draft(versions, identifier, editor)
-                    store_versions(conn, root, versions)
+                    versions_changed = True
                 target = {"id": identifier, "revision": 1 if existing is None else old_revision + 1}
+                if rebind_drafts and share_section_updates(versions, editor, {}, revision=target["revision"]):
+                    versions_changed = True
                 draft = self._bind_section({**editor, "lyricsCurrent": True}, target)
                 bound_revision, _ = store_draft(conn, root, current, draft)
-        return {"id": identifier, "sections": self.sections(),
-                **({"draftRevision": bound_revision} if bound_revision is not None else {})}
+            if versions_changed:
+                store_versions(conn, root, versions)
+            if bound_revision is not None:
+                if versions is None:
+                    versions = read_versions(conn, root)
+                return {"id": identifier, "sections": self._project_sections(conn, draft, versions),
+                        "draftRevision": bound_revision}
+        return {"id": identifier, "sections": self.sections()}
 
     def _relink_section(self, section, sources):
         audio_path = sources["audio"]
@@ -1496,6 +2019,7 @@ class AppSession:
     def render(self, body):
         from .render import _excerpt_frames
 
+        preview_captions = _export_preview_captions(body)
         analysis = self._completed_analysis(body.get("id"))
         source = analysis.sources
         result = analysis.result
@@ -1533,14 +2057,98 @@ class AppSession:
             "previewOnly": preview_only,
         }
         if "destination" not in body:
-            return self._enqueue("render", request)
+            return self._enqueue("render", request, preview_captions=preview_captions and not preview_only)
         if preview_only:
             raise ValueError("An MP4 export location can only be used for a finished video.")
         token = body["destination"]
         with self._lock:
             destination = self._export_destination(token)
         destination.protect_sources((source["audio"], *source["footage"].values()))
-        return self._enqueue("render", request, export_token=token)
+        return self._enqueue("render", request, export_token=token, preview_captions=preview_captions)
+
+    def prepare_video_clipboard(self, body):
+        from .render import _excerpt_frames
+
+        files = body.get("files")
+        if not isinstance(files, list) or not files or any(not isinstance(file, str) or not file for file in files):
+            raise ValueError("Copy one or more clips before pasting video.")
+        stored = self._completed_analysis(body.get("fromAnalysisId"))
+        song = self._completed_song(body.get("songId"))
+        destination_id = body.get("analysisId")
+        destination = self._completed_analysis(destination_id) if destination_id is not None else None
+        start = _time(body.get("start"), "the destination In point")
+        duration = _time(body.get("duration"), "the destination excerpt length", positive=True)
+        available = song.sources["sourceDuration"] - start
+        if duration > 120 + 1e-6 or duration > available + 1e-6 or available <= 0:
+            raise ValueError("Keep the pasted clips inside the destination In and Out points.")
+        duration = min(duration, available)
+        frames = _excerpt_frames(duration)
+        footage_paths = draft_paths(body.get("footage", []))
+        settings = _settings(body.get("settings", {}), _settings_base(body, destination.request.get("settings")
+                                                                    if destination is not None else None))
+
+        # Catalog appends publish replacement dictionaries under the session lock.
+        with self._lock:
+            source, copied_result = stored.sources, stored.result
+            existing = destination.sources if destination is not None else {}
+            result = destination.result if destination is not None else None
+        if destination is not None and existing["fingerprint"] != song.sources["fingerprint"]:
+            raise ValueError("The destination timeline belongs to a different soundtrack.")
+        paths = dict(existing.get("footage", {}))
+        signatures = dict(existing.get("footageSignatures", {}))
+        fingerprints = dict(existing.get("footageFingerprints", {}))
+        footage = list(result["footage"]) if result is not None else []
+        by_path = {Path(path): identifier for identifier, path in paths.items()}
+        copied = {row["id"]: row for row in copied_result["footage"]}
+        copied_paths = source["footage"]
+        copied_signatures = source.get("footageSignatures", {})
+        copied_fingerprints = source.get("footageFingerprints", {})
+        file_map, imported, checked = {}, [], {}
+        for file in dict.fromkeys(files):
+            if file not in copied or file not in copied_paths or file not in copied_signatures:
+                raise ValueError("A copied clip is unavailable. Copy the clips again.")
+            path, signature = copied_paths[file], tuple(copied_signatures[file])
+            identifier = by_path.get(Path(path))
+            if identifier is None:
+                identifier = uuid4().hex
+                by_path[Path(path)] = identifier
+                paths[identifier] = path
+                signatures[identifier] = signature
+                footage.append({**copied[file], "id": identifier})
+                imported.append(path)
+            elif tuple(signatures[identifier]) != signature:
+                raise ValueError(f"'{Path(path).name}' changed since it was linked to the destination timeline.")
+            if file in copied_fingerprints:
+                fingerprints.setdefault(identifier, copied_fingerprints[file])
+            checked[path] = signature
+            file_map[file] = identifier
+
+        require_footage_signatures(checked, changed="The copied clip '{name}' moved or changed. Relink it and copy it again.")
+        audio = song.sources["audio"]
+        require_footage_signatures({audio: song.sources["audioSignature"]},
+                                   changed="The soundtrack '{name}' moved or changed. Load it again before pasting.")
+        if result is None:
+            waveform = song.result["waveform"]
+            scale = len(waveform) / song.sources["sourceDuration"]
+            result = {
+                "audio": song.result["audio"], "start": start, "duration": duration, "cutStart": start,
+                "sectionId": None, "sectionRevision": None,
+                "cuts": [{"file": None, "source_start": 0, "start": 0, "end": frames / FPS}],
+                "beats": [beat - start for beat in song.result["beats"] if start <= beat < start + duration],
+                "waveform": waveform[math.floor(start * scale):math.ceil((start + duration) * scale)],
+                "words": [], "lines": [], "warnings": [],
+            }
+        sources = {**song.sources, "footage": paths, "footageSignatures": signatures,
+                   "footageFingerprints": fingerprints}
+        identifier = uuid4().hex
+        with self._lock:
+            if self._closed:
+                raise ValueError("The application is closing.")
+            prepared = {**result, "footage": self._footage_thumbnails(footage, sources), "fileMap": file_map,
+                        "restoredFootage": list(dict.fromkeys([*footage_paths, *imported]))}
+            self._jobs[identifier] = _Job(identifier, "analyze", {"settings": settings}, status="done", stage="Complete",
+                                          result=prepared, sources=sources)
+        return {"id": identifier}
 
     def footage_bin(self, body):
         paths = list(dict.fromkeys(path.strip() for path in draft_paths(body.get("footage"))))
@@ -1554,14 +2162,16 @@ class AppSession:
                      for row in self._thumbnails.values()}
         return self._enqueue("footage-bin", {"footage": paths, "knownFootage": known, "analysisId": identifier})
 
-    def _thumbnail_url(self, source, signature, duration):
+    def _thumbnail_url(self, source, signature, duration, *, source_time=None):
         # Call under the session lock. Identifiers are stable for an exact source version, across analyses.
-        key = Path(source), tuple(signature)
+        key = Path(source), tuple(signature), source_time
         identifier = self._thumbnail_ids.get(key)
         if identifier is None:
             identifier = uuid4().hex
             self._thumbnail_ids[key] = identifier
             self._thumbnails[identifier] = {"source": source, "sourceSignature": signature, "sourceDuration": duration}
+            if source_time is not None:
+                self._thumbnails[identifier]["sourceTime"] = source_time
         return f"/thumbnail/{identifier}"
 
     def _footage_thumbnails(self, footage, sources):
@@ -1600,19 +2210,88 @@ class AppSession:
             analysis.result = {**analysis.result, "footage": footage}
         return {**result, "footage": footage, "added": added}
 
-    def thumbnail(self, identifier):
+    def open_preview_scope(self):
+        with self._lock:
+            if self._closed:
+                raise ValueError("The application is closing.")
+            identifier = uuid4().hex
+            self._preview_scopes[identifier] = set()
+            return identifier
+
+    def _preview_scope_open(self, identifier):
+        return identifier is None or (isinstance(identifier, str) and identifier in self._preview_scopes)
+
+    def _add_preview_consumer(self, job, scope):
+        if job.status in {"queued", "running"}:
+            job.preview_consumers.add(scope)
+            if scope is not None:
+                self._preview_scopes[scope].add(job.identifier)
+
+    def _forget_preview_consumers(self, job):
+        if self._jobs.get(job.identifier) is job:
+            for scope in job.preview_consumers:
+                if scope is not None and scope in self._preview_scopes:
+                    self._preview_scopes[scope].discard(job.identifier)
+        job.preview_consumers.clear()
+
+    @staticmethod
+    def _stop_workers(workers):
+        for worker in workers:
+            try:
+                worker.close()
+            except OSError as error:
+                print(f"Could not stop a media worker: {error}", file=sys.stderr)
+
+    def cancel_preview_scope(self, body):
+        scope = body.get("id")
+        if not isinstance(scope, str) or re.fullmatch(r"[0-9a-f]{32}", scope) is None:
+            raise ValueError("Choose an open preview session.")
+        workers = []
+        with self._lock:
+            jobs = self._preview_scopes.pop(scope, None)
+            if jobs is None:
+                return {"cancelled": False}
+            for identifier in jobs:
+                job = self._jobs.get(identifier)
+                if (job is None or scope not in job.preview_consumers
+                        or job.status not in {"queued", "running"}):
+                    continue
+                job.preview_consumers.remove(scope)
+                if job.preview_consumers:
+                    continue
+                job.status, job.stage = "cancelled", "Preview closed"
+                if job.task is not None:
+                    job.task.cancel()
+                if job.worker is not None:
+                    workers.append(job.worker)
+        if workers:
+            threading.Thread(target=self._stop_workers, args=(workers,), daemon=True).start()
+        return {"cancelled": True}
+
+    def thumbnail(self, identifier, preview_scope=None):
         with self._lock:
             request = self._thumbnails.get(identifier)
-            if self._closed or request is None:
+            if self._closed or request is None or not self._preview_scope_open(preview_scope):
                 return None
-            task = self._thumbnail_tasks.get(identifier)
-            if task is None:
-                job = _Job(identifier, "thumbnail", request)
+            job = self._jobs.get(identifier)
+            if job is not None and job.status == "done" and job.output is not None and job.output.is_file():
+                return job.output
+            if job is None or job.status not in {"queued", "running"}:
+                job = _Job(identifier, "thumbnail", request, stage_id=uuid4().hex)
+                source = Path(request["source"])
+                try:
+                    current = source.resolve(strict=True) == source and _media_signature(source) == tuple(request["sourceSignature"])
+                except OSError:
+                    return None
+                if not current:
+                    return None
+                if self._restore_playback(job, self._media_key("thumbnail", request)):
+                    return job.output
                 self._jobs[identifier] = job
-                task = self._bin_executor.submit(self._run, job)
-                self._thumbnail_tasks[identifier] = task
+                job.task = self._bin_executor.submit(self._run, job)
+            self._add_preview_consumer(job, preview_scope)
         try:
-            task.result(timeout=30)
+            job.task.result(timeout=30)
         except (CancelledError, TimeoutError):
             return None
         return self.output(identifier, operation="thumbnail")
@@ -1640,7 +2319,7 @@ class AppSession:
             duration = thumbnail["sourceDuration"]
             changed = "The footage changed after it was imported. Add the original clip again."
         else:
-            analysis = self._completed_analysis(body.get("analysisId"))
+            analysis = self._completed_clip_source(body.get("analysisId"))
             file = body.get("file")
             footage = analysis.sources["footage"]
             if not isinstance(file, str) or file not in footage:
@@ -1659,7 +2338,14 @@ class AppSession:
         except OSError as error:
             raise ValueError("The analyzed footage is unavailable. Reopen its original file.") from error
         if expected is not None and signature != tuple(expected):
-            raise ValueError(changed)
+            if "thumbnailId" in body or analysis.operation != "batch-preview":
+                raise ValueError(changed)
+            assets = {file: analysis.sources["projectAssets"][file]}
+            match = restore_plan_assets(assets, [{"file": file}])[file]
+            source, signature = Path(match["path"]), tuple(match["signature"])
+            with self._lock:
+                analysis.sources["footage"][file] = str(source)
+                analysis.sources["footageSignatures"][file] = signature
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
             duration = None
         if window_start is not None and duration is not None:
@@ -1674,7 +2360,8 @@ class AppSession:
         }
         if expected is not None and duration is not None:
             request["sourceDuration"] = duration
-        return self._enqueue("clip", request, clip_key=(source, signature, force_encode, window_start))
+        return self._enqueue("clip", request, clip_key=(source, signature, force_encode, window_start),
+                             preview_scope=body.get("previewScope"))
 
     def _cached_clip(self, key):
         cached = self._clip_jobs.get(key)
@@ -1685,31 +2372,208 @@ class AppSession:
             return cached
         return None
 
-    def _enqueue(self, operation, request, *, clip_key=None, export_token=None):
+    @staticmethod
+    def _media_key(operation, request, clip_key=None):
+        if operation == "clip":
+            source, signature, force_encode, window = clip_key
+            identity = (str(source), signature, force_encode, window)
+        elif operation == "original":
+            identity = (request["source"], request["sourceSignature"], _ORIGINAL_PREVIEW_PROFILE)
+        elif operation == "thumbnail":
+            identity = (request["source"], request["sourceSignature"], request["sourceDuration"], request.get("sourceTime"))
+        else:
+            identity = (request["audio"], request["audioSignature"], _SONG_ANALYSIS_REVISION)
+        return MediaCache.key(operation, identity)
+
+    def _complete_playback(self, job, result, path):
+        _, result_key, route = _PLAYBACK_STAGES[job.operation]
+        result[result_key] = f"{route}/{job.identifier}"
+        job.output = path
+        if job.operation == "song":
+            job.sources = result.pop("sources", None)
+            if (section := job.request.get("section")) is not None and job.sources is not None:
+                self._relink_section(section, job.sources)
+
+    def _restore_playback(self, job, key, accept=None):
+        name, _, _ = _PLAYBACK_STAGES[job.operation]
+        stage = self.work_root / (job.stage_id or job.identifier)
+        path = stage / name
+        result = self._media_cache.restore(key, path, accept=accept)
+        if result is None:
+            return False
+        try:
+            self._complete_playback(job, result, path)
+        except BaseException:
+            self._remove_stage(stage)
+            raise
+        job.result = result
+        job.status, job.stage = "done", "Complete"
+        self._jobs[job.identifier] = job
+        return True
+
+    def _restore_original_preview(self, job):
+        known = self._media_cache.restore(self._media_key("original", job.request))
+        duration = known.get("duration") if known else None
+        if (type(duration) not in (int, float) or not math.isfinite(duration) or not 0 < duration <= 30 * 60
+                or duration != job.request.get("sourceDuration", duration)):
+            return False
+        try:
+            path = self._direct_clip_source(job.request)
+        except (OSError, ValueError):
+            return False
+        result = {"previewMode": "direct", "sourceStart": 0, "previewDuration": duration, "duration": duration}
+        self._complete_playback(job, result, path)
+        job.result = result
+        job.status, job.stage = "done", "Complete"
+        self._jobs[job.identifier] = job
+        return True
+
+    def _cached_song(self, request, *, preview_scope=None):
+        try:
+            path = _local_path(request["audio"])
+            if not path.is_file():
+                return None
+            signature = _media_signature(path)
+        except (ValueError, OSError, RuntimeError):
+            return None
+        expected = request.get("expectedFingerprint")
+        key = self._media_key("song", {"audio": str(path), "audioSignature": signature})
+
+        def matches(sources):
+            return (isinstance(sources, dict) and sources.get("audio") == str(path)
+                    and sources.get("audioSignature") in (signature, list(signature))
+                    and isinstance(sources.get("fingerprint"), str)
+                    and (not expected or sources["fingerprint"] == expected))
+
         with self._lock:
             if self._closed:
                 raise ValueError("The application is closing.")
+            if not self._preview_scope_open(preview_scope):
+                raise ValueError("This preview has closed.")
+            current = self._song_jobs.get(key)
+            if current is not None and current.output.is_file() and matches(current.sources):
+                if (section := request.get("section")) is not None:
+                    self._relink_section(section, current.sources)
+                return current
+            job = _Job(uuid4().hex, "song", request)
+            if self._restore_playback(job, key, lambda result: matches(result.get("sources"))):
+                self._song_jobs[key] = job
+                return job
+        return None
+
+    def _enqueue(self, operation, request, *, clip_key=None, export_token=None, export_destination=None,
+                 preview_scope=None, preview_captions=False):
+        if operation == "song" and (song := self._cached_song(request, preview_scope=preview_scope)) is not None:
+            return {"id": song.identifier}
+        with self._lock:
+            if self._closed:
+                raise ValueError("The application is closing.")
+            if not self._preview_scope_open(preview_scope):
+                raise ValueError("This preview has closed.")
             if clip_key is not None:
                 cached = self._cached_clip((*clip_key[:-1], None)) or self._cached_clip(clip_key)
                 if cached is not None:
+                    self._add_preview_consumer(cached, preview_scope)
                     return {"id": cached.identifier}
             if operation == "model-setup":
                 existing = self._model_setup_job
                 if existing is not None and existing.status in {"queued", "running"}:
                     return {"id": existing.identifier}
-            destination = None
+            destination = export_destination
             if export_token is not None:
                 destination = self._export_destination(export_token)
                 self._export_destinations.pop(export_token)
             job = _Job(uuid4().hex, operation, request, clip_key=clip_key, export_destination=destination)
-            self._jobs[job.identifier] = job
             if clip_key is not None:
+                full_key = (*clip_key[:-1], None)
+                if not request.get("forceEncode") and self._restore_original_preview(job):
+                    self._clip_jobs[full_key] = job
+                    return {"id": job.identifier}
+                for candidate in dict.fromkeys((full_key, clip_key)):
+                    if self._restore_playback(job, self._media_key("clip", request, candidate)):
+                        self._clip_jobs[candidate] = job
+                        return {"id": job.identifier}
                 self._clip_jobs[clip_key] = job
+            self._jobs[job.identifier] = job
+            if operation in _PLAYBACK_STAGES:
+                self._add_preview_consumer(job, preview_scope)
             if operation == "model-setup":
                 self._model_setup_job = job
-            executor = self._bin_executor if operation == "footage-bin" else self._executor
-            executor.submit(self._run, job)
+            if operation == "footage-bin":
+                executor = self._bin_executor
+            elif operation == "clip":
+                executor = self._preview_executor
+            elif operation == "render":
+                if preview_captions and request["words"] and request["settings"]["captions"] != "off":
+                    job.pending_caption_frames = []
+                    job.stage = "Drawing lyrics from the preview"
+                    return {"id": job.identifier}
+                executor = self._render_executor
+            else:
+                executor = self._executor
+            job.task = executor.submit(self._run, job)
         return {"id": job.identifier}
+
+    def export_caption_source(self, identifier):
+        with self._lock:
+            job = self._jobs.get(identifier)
+            if job is None or job.operation != "render" or self._closed:
+                raise ValueError("This export is no longer available.")
+            if job.pending_caption_frames is None:
+                return {"frames": 0}
+            duration = job.request["duration"]
+            return {"words": job.request["words"], "settings": job.request["settings"], "duration": duration,
+                    "frames": _frame_count(duration), "fps": FPS}
+
+    def _pending_caption_job(self, identifier):
+        job = self._jobs.get(identifier)
+        if job is None or job.pending_caption_frames is None or self._closed:
+            raise ValueError("This export is no longer waiting for lyric frames.")
+        return job
+
+    def store_export_caption(self, identifier, index, data):
+        with self._lock:
+            job = self._pending_caption_job(identifier)
+            frames = job.pending_caption_frames
+            if not 0 <= index < _frame_count(job.request["duration"]) or (frames and index <= frames[-1]) or (
+                    not frames and index != 0):
+                raise ValueError("Send export lyric frames in order, starting at frame zero.")
+            if not 33 <= len(data) <= _MAX_CAPTION_PNG_BYTES or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+                raise ValueError("Send a PNG from the lyric preview.")
+            if struct.unpack_from(">II", data, 16) != _DIMENSIONS[job.request["settings"]["aspect"]]:
+                raise ValueError("The lyric image must match the video frame size.")
+            if job.caption_stage is None:
+                folder = self.work_root / f"captions-{identifier}"
+                folder.mkdir()
+                job.caption_stage = folder
+            with (job.caption_stage / f"{index}.png").open("xb") as image:
+                image.write(data)
+            frames.append(index)
+        return {}
+
+    def finish_export_captions(self, identifier):
+        with self._lock:
+            job = self._pending_caption_job(identifier)
+            if not job.pending_caption_frames:
+                raise ValueError("Draw the first lyric frame before exporting.")
+            job.request["captionFrames"] = [[index, str(job.caption_stage / f"{index}.png")]
+                                             for index in job.pending_caption_frames]
+            job.task = self._render_executor.submit(self._run, job)
+            job.pending_caption_frames = None
+            job.stage = "Waiting for the media worker"
+        return {}
+
+    def cancel_export_captions(self, identifier):
+        with self._lock:
+            job = self._jobs.get(identifier)
+            if job is None or job.pending_caption_frames is None:
+                return {}
+            folder, job.caption_stage = job.caption_stage, None
+            job.pending_caption_frames = None
+            job.status, job.stage = "cancelled", "Lyric preparation canceled"
+        if folder is not None:
+            self._remove_stage(folder)
+        return {}
 
     def job(self, identifier):
         with self._lock:
@@ -1724,15 +2588,83 @@ class AppSession:
             if job.request.get("previewOnly") and not include_preview:
                 return None
             path = job.output if job.status == "done" and not self._closed else None
+            direct = operation == "clip" and job.result and job.result.get("previewMode") == "direct"
         try:
+            if path and direct:
+                return self._direct_clip_source(job.request)
             return path if path and path.resolve(strict=True) == path and path.is_file() else None
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     def _check_export_active(self):
         with self._lock:
             if self._closed:
                 raise CancelledError
+
+    @staticmethod
+    def _direct_clip_source(request):
+        path = _local_path(request["source"])
+        if path != Path(request["source"]) or not path.is_file() or _media_signature(path) != tuple(request["sourceSignature"]):
+            raise ValueError("The footage changed while preparing the preview. Open the original clip again.")
+        return path
+
+    def _run_thumbnail_command(self, job, command):
+        with self._lock:
+            if self._closed or job.status == "cancelled":
+                raise CancelledError
+            worker = job.worker = _WorkerProcess(command=[media_program(command[0]), *command[1:]])
+        try:
+            with worker.process.stdout as output:
+                detail = output.read()
+            if worker.process.wait() != 0:
+                raise RuntimeError(f"FFmpeg failed: {detail.strip()[-1200:] or 'Could not prepare the preview frame.'}")
+        finally:
+            self._stop_workers((worker,))
+            with self._lock:
+                job.worker = None
+
+    def _read_worker_result(self, job, worker):
+        diagnostics = deque(maxlen=5)
+        result = error = None
+        with worker.process.stdout as output:
+            for line in output:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    diagnostics.append(line.strip())
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("event")
+                if kind == "stage":
+                    with self._lock:
+                        if job.status != "cancelled":
+                            job.stage = event["stage"]
+                elif kind == "result":
+                    result = event["result"]
+                elif kind == "error":
+                    error = event["error"]
+        if worker.process.wait() != 0 or result is None:
+            raise RuntimeError(error or (diagnostics[-1] if diagnostics else "The media worker stopped before it finished."))
+        return result
+
+    def _store_playback(self, job, result, media_path, full_clip_key):
+        if job.operation == "song":
+            source = result.get("sources") or {}
+            if not source.get("audioSignature") or not source.get("audio"):
+                return None
+            key = self._media_key("song", source)
+        elif job.operation == "clip":
+            covers_source = result.get("sourceStart") == 0 and result.get("previewDuration") == result.get("duration")
+            key = self._media_key("clip", job.request, full_clip_key if covers_source else job.clip_key)
+        else:
+            key = self._media_key("thumbnail", job.request)
+        try:
+            self._media_cache.store(key, media_path, result)
+        except (OSError, ValueError):
+            # A generated preview can still play if the persistent cache is unavailable.
+            pass
+        return key
 
     def _run(self, job):
         staging = None
@@ -1743,7 +2675,7 @@ class AppSession:
         try:
             request = {"operation": job.operation, **job.request}
             with self._lock:
-                if self._closed:
+                if self._closed or job.status == "cancelled":
                     return
                 if full_clip_key is not None:
                     cached = self._cached_clip(full_clip_key)
@@ -1756,7 +2688,7 @@ class AppSession:
                 job.status = "running"
                 job.stage = "Starting the media worker"
                 if playback is not None or job.operation == "render":
-                    stage_dir = self.work_root / job.identifier
+                    stage_dir = self.work_root / (job.stage_id or job.identifier)
                     stage_dir.mkdir()
                     staging = stage_dir
                     name = playback[0] if playback is not None else "video.mp4"
@@ -1765,30 +2697,26 @@ class AppSession:
                     self.model_dir.parent.mkdir(parents=True, exist_ok=True)
                     model_staging = TemporaryDirectory(prefix=".model-setup-", dir=self.model_dir.parent)
                     request["staging"] = model_staging.name
-                job.worker = _WorkerProcess(request)
-            diagnostics = deque(maxlen=5)
-            result = None
-            error = None
-            with job.worker.process.stdout as output:
-                for line in output:
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        diagnostics.append(line.strip())
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    kind = event.get("event")
-                    if kind == "stage":
-                        with self._lock:
-                            job.stage = event["stage"]
-                    elif kind == "result":
-                        result = event["result"]
-                    elif kind == "error":
-                        error = event["error"]
-            return_code = job.worker.process.wait()
-            if return_code != 0 or result is None:
-                raise RuntimeError(error or (diagnostics[-1] if diagnostics else "The media worker stopped before it finished."))
+                if job.operation != "thumbnail":
+                    worker = job.worker = _WorkerProcess(request)
+            if job.operation == "thumbnail":
+                result = _thumbnail(request, run=lambda command: self._run_thumbnail_command(job, command))
+            else:
+                result = self._read_worker_result(job, worker)
+            with self._lock:
+                if self._closed or job.status == "cancelled":
+                    return
+            media_key = None
+            direct = job.operation == "clip" and result.get("previewMode") == "direct"
+            if playback is not None:
+                if direct:
+                    media_path = self._direct_clip_source(job.request)
+                    self._store_original_preview(job, result)
+                else:
+                    media_path = staging / playback[0]
+                    if media_path.resolve() != media_path or not media_path.is_file():
+                        raise RuntimeError("The worker did not create playable media.")
+                    media_key = self._store_playback(job, result, media_path, full_clip_key)
             export = job.export_destination
             if export is not None:
                 with self._lock:
@@ -1797,21 +2725,15 @@ class AppSession:
                     job.stage = "Saving MP4"
                 temp_video = export_staging.enter_context(export.stage(staging / "video.mp4", self._check_export_active))
             with self._lock:
-                if self._closed:
+                if self._closed or job.status == "cancelled":
                     return
                 if playback is not None:
-                    name, result_key, route = playback
-                    media_path = staging / name
-                    if media_path.resolve() != media_path or not media_path.is_file():
-                        raise RuntimeError("The worker did not create playable media.")
-                    result[result_key] = f"{route}/{job.identifier}"
-                    job.output = media_path
-                    if job.operation == "song":
-                        job.sources = result.pop("sources", None)
-                        if (section := job.request.get("section")) is not None and job.sources is not None:
-                            self._relink_section(section, job.sources)
+                    self._complete_playback(job, result, media_path)
+                    if job.operation == "song" and media_key is not None:
+                        self._song_jobs[media_key] = job
                     # The active session, rather than the completed worker, now owns this stage.
-                    staging = None
+                    if not direct:
+                        staging = None
                 elif staging is not None:
                     preview_only = job.request["previewOnly"]
                     if export is not None:
@@ -1842,22 +2764,32 @@ class AppSession:
                     self._clip_jobs[full_clip_key] = job
         except Exception as error:
             with self._lock:
-                if not self._closed:
+                if not self._closed and job.status != "cancelled":
                     job.error = str(error)[:1200] or "The media job failed."
                     job.status, job.stage = "error", "Could not complete the job"
         finally:
             with self._lock:
-                if job.worker is not None:
-                    job.worker.close()
-                    job.worker = None
+                worker, job.worker = job.worker, None
+                caption_stage, job.caption_stage = job.caption_stage, None
+                self._forget_preview_consumers(job)
+            if worker is not None:
+                self._stop_workers((worker,))
             try:
                 export_staging.close()
             except OSError as error:
                 print(f"Could not clear the temporary export folder: {error}", file=sys.stderr)
             if staging is not None:
                 self._remove_stage(staging)
+            if caption_stage is not None:
+                self._remove_stage(caption_stage)
             if model_staging is not None:
                 model_staging.cleanup()
+
+    def _store_original_preview(self, job, result):
+        try:
+            self._media_cache.store(self._media_key("original", job.request), None, {"duration": result["duration"]})
+        except (OSError, ValueError):
+            pass
 
     def _remove_stage(self, staging):
         try:
@@ -1881,14 +2813,21 @@ class AppSession:
                 return
             self._closed = True
             self._export_destinations.clear()
-            for job in self._jobs.values():
-                if job.worker is not None:
-                    job.worker.close()
+            self._batch_export_folders.clear()
+            self._preview_scopes.clear()
+            workers = [job.worker for job in self._jobs.values() if job.worker is not None]
+        self._stop_workers(workers)
         self._executor.shutdown(wait=True, cancel_futures=True)
+        self._preview_executor.shutdown(wait=True, cancel_futures=True)
+        self._render_executor.shutdown(wait=True, cancel_futures=True)
         self._bin_executor.shutdown(wait=True, cancel_futures=True)
         for job in self._jobs.values():
-            if job.operation in _PLAYBACK_STAGES and job.output is not None:
-                self._remove_stage(job.output.parent)
+            if job.caption_stage is not None:
+                self._remove_stage(job.caption_stage)
+            stage = self.work_root / (job.stage_id or job.identifier)
+            if job.operation in _PLAYBACK_STAGES and job.output is not None and job.output.parent == stage:
+                self._remove_stage(stage)
+        self._media_cache.prune()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -1918,18 +2857,26 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _json(self, status, data):
         content = json.dumps(data, allow_nan=False).encode("utf-8")
-        self._headers(status, "application/json; charset=utf-8", len(content))
-        if self.command != "HEAD":
-            self.wfile.write(content)
+        try:
+            self._headers(status, "application/json; charset=utf-8", len(content))
+            if self.command != "HEAD":
+                self.wfile.write(content)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            self.close_connection = True
 
-    def _file(self, path, *, attachment=False, ranges=False, media_type=None):
+    def _file(self, path, *, attachment=False, ranges=False, media_type=None, expected_signature=None):
         try:
             file = path.open("rb")
         except OSError:
             self._json(404, {"error": "That file is unavailable."})
             return
         with file:
-            size = os.fstat(file.fileno()).st_size
+            details = os.fstat(file.fileno())
+            size = details.st_size
+            if expected_signature is not None and (
+                    details.st_dev, details.st_ino, size, details.st_mtime_ns) != expected_signature[:4]:
+                self._json(404, {"error": "The preview source changed. Open the original media again."})
+                return
             kind = media_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             start, end = 0, size - 1
             status, extra = 200, {}
@@ -1970,15 +2917,21 @@ class _Handler(BaseHTTPRequestHandler):
         request_url = urlsplit(self.path)
         path = request_url.path
         session = self.server.session
+        try:
+            preview_scope = parse_qs(request_url.query, max_num_fields=8).get("previewScope", [None])[0]
+        except ValueError:
+            self._json(400, {"error": "The request contains too many fields."})
+            return
         if path == "/api/state":
             ready = model_ready(session.model_dir)
-            self._json(200, {"templates": session.templates(), "sections": session.sections(),
-                             "skin": session.skin(),
+            self._json(200, {"templates": session.templates(), "skin": session.skin(),
+                             "videoLooks": session.video_looks(),
                              "modelReady": ready, "modelSetupPrompt": not ready and session.model_setup_prompt(),
                              "fonts": installed_families()})
         elif path == "/api/draft":
             try:
-                self._json(200, session.draft())
+                song_id = parse_qs(request_url.query, max_num_fields=4).get("songId", [None])[0]
+                self._json(200, session.draft(song_id, include_version=True))
             except (ValueError, OSError, sqlite3.Error):
                 self._json(500, {"error": "The saved draft could not be opened. Keep the data folder to recover your edit."})
         elif path == "/api/lyric-groups":
@@ -1988,9 +2941,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": "The saved lyric groups could not be opened."})
         elif path == "/api/versions":
             try:
-                self._json(200, session.versions())
+                versions = session.versions()
+                if preview_scope == "1":
+                    versions["previewScope"] = session.open_preview_scope()
+                self._json(200, versions)
             except (ValueError, OSError, sqlite3.Error):
                 self._json(500, {"error": "The saved drafts could not be listed."})
+        elif path == "/api/project-batch":
+            try:
+                self._json(200, session.project_batch(open_preview=preview_scope == "1"))
+            except (ValueError, OSError, sqlite3.Error):
+                self._json(500, {"error": "The project’s timelines could not be listed."})
         elif path == "/api/batch-draft":
             try:
                 fields = parse_qs(request_url.query, max_num_fields=2)
@@ -2013,6 +2974,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"scale": caption_font_scale(family)})
         elif path == "/api/templates":
             self._json(200, {"templates": session.templates()})
+        elif match := re.fullmatch(r"/api/export-captions/([0-9a-f]{32})", path):
+            try:
+                self._json(200, session.export_caption_source(match[1]))
+            except ValueError as error:
+                self._json(404, {"error": str(error)})
         elif (match := re.fullmatch(r"/api/jobs/([0-9a-f]{32})", path)) and (job := session.job(match[1])):
             self._json(200, job)
         elif (match := re.fullmatch(r"/(preview|download)/([0-9a-f]{32})", path)) and (
@@ -2023,12 +2989,17 @@ class _Handler(BaseHTTPRequestHandler):
             output := session.output(match[1], operation="song")
         ):
             self._file(output, ranges=True, media_type="audio/mp4")
+        elif (match := re.fullmatch(r"/batch-audio/([0-9a-f]{32})", path)) and (
+            output := session.batch_audio_source(match[1])
+        ):
+            source, signature = output
+            self._file(source, ranges=True, expected_signature=signature)
         elif (match := re.fullmatch(r"/clip/([0-9a-f]{32})", path)) and (
             output := session.output(match[1], operation="clip")
         ):
-            self._file(output, ranges=True, media_type="video/mp4")
+            self._file(output, ranges=True, media_type="video/mp4", expected_signature=session.direct_clip_signature(match[1]))
         elif (match := re.fullmatch(r"/thumbnail/([0-9a-f]{32})", path)) and (
-            output := session.thumbnail(match[1])
+            output := session.thumbnail(match[1], preview_scope)
         ):
             self._file(output, media_type="image/jpeg")
         elif path == "/":
@@ -2050,24 +3021,35 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "Use the embedded editor or the application’s loopback address."})
             return
         session = self.server.session
+        request_url = urlsplit(self.path)
+        if caption_route := re.fullmatch(r"/api/export-captions/([0-9a-f]{32})/(frame|finish|cancel)", request_url.path):
+            self._post_export_caption(session, caption_route[1], caption_route[2], request_url.query)
+            return
         actions = {"/api/song": (session.load_song, 202), "/api/clip": (session.preview_clip, 202),
                    "/api/footage-bin": (session.footage_bin, 202),
+                   "/api/clipboard/prepare-video": (session.prepare_video_clipboard, 202),
                    "/api/preferences/skin": (session.save_skin, 200),
                    "/api/model/setup": (session.setup_model, 202),
                    "/api/analyze": (session.analyze, 202), "/api/render": (session.render, 202),
                    "/api/draft": (session.save_draft, 200), "/api/draft/resume": (session.resume_draft, 202),
                    "/api/lyric-groups": (session.save_lyric_group, 200),
-                   "/api/versions/prepare": (session.prepare_version, 202),
+                   "/api/lyric-groups/delete": (session.delete_lyric_group, 200),
                    "/api/versions/create": (session.create_version, 200), "/api/versions/open": (session.open_version, 200),
                    "/api/versions/rename": (session.rename_version, 200),
                    "/api/versions/delete": (session.delete_version, 200),
                    "/api/batch-draft": (session.save_batch_draft, 200),
                    "/api/batch-draft/resume": (session.resume_batch_draft, 202),
+                   "/api/project-batch/timeline": (session.project_batch_timeline, 200),
+                   "/api/project-batch/audio": (session.project_batch_audio, 202),
+                   "/api/project-batch/filmstrip": (session.project_batch_filmstrip, 200),
+                   "/api/previews/cancel": (session.close_preview, 200),
+                   "/api/project-batch/export": (session.export_project_batch, 202),
+                   "/api/video-looks": (session.save_video_look, 200),
                    "/api/templates": (session.save_template, 200), "/api/sections": (session.save_section, 200),
                    "/api/sections/activate": (session.activate_section, 200),
                    "/api/sections/delete": (session.delete_section, 200),
                    "/api/sections/rename": (session.rename_section, 200)}
-        entry = actions.get(urlsplit(self.path).path)
+        entry = actions.get(request_url.path)
         if entry is None:
             self._json(404, {"error": "This action is unavailable."})
             return
@@ -2093,6 +3075,31 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": "Local app state could not be opened or saved."})
             return
         self._json(success, result)
+
+    def _post_export_caption(self, session, identifier, action, query):
+        try:
+            if action == "frame":
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "image/png" or not 33 <= length <= _MAX_CAPTION_PNG_BYTES:
+                    raise ValueError("Send an export lyric PNG up to 10 MB.")
+                frame = re.fullmatch(r"index=([0-9]{1,10})", query)
+                if frame is None:
+                    raise ValueError("Send the video frame index with the lyric image.")
+                data = self.rfile.read(length)
+                if len(data) != length:
+                    raise ValueError("The lyric image upload did not finish.")
+                result = session.store_export_caption(identifier, int(frame[1]), data)
+            elif action == "finish":
+                result = session.finish_export_captions(identifier)
+            else:
+                result = session.cancel_export_captions(identifier)
+        except ValueError as error:
+            self._json(400, {"error": str(error)})
+            return
+        except OSError:
+            self._json(500, {"error": "The temporary lyric frames could not be saved."})
+            return
+        self._json(200, result)
 
     def log_message(self, *_):
         pass

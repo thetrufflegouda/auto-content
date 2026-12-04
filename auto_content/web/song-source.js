@@ -1,3 +1,5 @@
+import { frameAlignedOut } from "./clip-edits.js";
+
 const $ = (id) => document.getElementById(id);
 const initialLength = 20;
 const placementLabels = { "range-in": "Set In point", "range-out": "Set Out point", "range-move": "Move excerpt" };
@@ -69,12 +71,15 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
     const previous = { ...selection };
     const inPlaced = previous.inPlaced || placement !== "range-out";
     const outPlaced = previous.outPlaced || placement !== "range-in";
-    const updated = { start, end, locked: false, inPlaced, outPlaced, placed: inPlaced && outPlaced };
+    const out = outPlaced && placement !== "range-move"
+      ? frameAlignedOut(start, end, Math.min(1, source.duration), Math.min(maximumExcerptLength, source.duration - start))
+      : end;
+    const updated = { start, end: out, locked: false, inPlaced, outPlaced, placed: inPlaced && outPlaced };
     const moving = placement === "range-move" && previous.placed && previous.start !== start &&
       Math.abs((end - start) - (previous.end - previous.start)) < 1e-7;
     const timeline = moving ? moveExcerpt(previous, updated) : null;
     updateRange(updated, timeline?.redo);
-    if (previous.start !== start || previous.end !== end ||
+    if (previous.start !== start || previous.end !== out ||
         previous.inPlaced !== inPlaced || previous.outPlaced !== outPlaced) {
       const restore = (range, updateTimeline) => {
         if (current() !== source || rangeContext !== context) return false;
@@ -112,6 +117,18 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
     onSource(null);
   }
 
+  function bindSong(next, section, draft) {
+    const restoredRange = draft?.range ? checkedRange(draft.range, next.duration) : null;
+    const { inPlaced = false, outPlaced = false } = draft?.range || {};
+    rangeContext += 1;
+    song = next;
+    verifiedSection = section ? { id: section.id, revision: section.revision } : null;
+    selection = restoredRange ? { ...restoredRange, locked: false, inPlaced, outPlaced, placed: inPlaced && outPlaced }
+      : section ? savedRange(section) : { start: 0, end: Math.min(initialLength, song.duration), locked: false,
+        inPlaced: false, outPlaced: false, placed: false };
+    renderFields();
+  }
+
   function load(path, section = null, draft = null, { preserveCurrent = false } = {}) {
     const source = path.trim();
     if (pending?.path === source && pending.section?.id === section?.id &&
@@ -131,6 +148,11 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
       onSource(song);
       return Promise.resolve(song);
     }
+    if (draft?.reusableSongId && song?.id === draft.reusableSongId && song.path === source) {
+      bindSong(song, section, draft);
+      onSource(song);
+      return Promise.resolve(song);
+    }
 
     pending = request;
     const previous = preserveCurrent ? song : null;
@@ -146,14 +168,7 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
         }, isCurrent);
         if (!completed || !isCurrent()) return null;
         const { id, result } = completed;
-        const restoredRange = draft?.range ? checkedRange(draft.range, result.duration) : null;
-        song = { ...result, id, path: source };
-        verifiedSection = request.section ? { id: request.section.id, revision: request.section.revision } : null;
-        const { inPlaced = false, outPlaced = false } = draft?.range || {};
-        selection = restoredRange ? { ...restoredRange, locked: false, inPlaced, outPlaced, placed: inPlaced && outPlaced }
-          : section ? savedRange(section) : { start: 0, end: Math.min(initialLength, song.duration), locked: false,
-            inPlaced: false, outPlaced: false, placed: false };
-        renderFields();
+        bindSong({ ...result, id, path: source }, request.section, draft);
         audio.src = result.audioUrl;
         audio.load();
         message(status, result.warnings?.join(" ") || "");
@@ -178,8 +193,8 @@ export function createSongSource({ runJob, message, onSource, onRange, onEdit = 
   for (const field of [startField, endField]) {
     const place = () => {
       try {
-        setRange({ start: startField.valueAsNumber, end: endField.valueAsNumber },
-          field === startField ? "range-in" : "range-out");
+        if (field === startField) setRange({ start: field.valueAsNumber, end: selection?.end }, "range-in");
+        else setRange({ start: selection?.start, end: field.valueAsNumber }, "range-out");
       } catch (error) {
         renderFields();
         message($("lyric-timeline-notice"), error.message, true);

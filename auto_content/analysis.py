@@ -21,6 +21,7 @@ BEAT_HOP_LENGTH = 220
 BEAT_FFT_SIZE = 1_024
 BEAT_CONTEXT_SECONDS = 4.0
 BEAT_SUPPORT_SECONDS = 0.040
+BEAT_ATTACK_MAX_LEAD = 0.050
 WHISPER_SAMPLE_RATE = 16_000
 WAVEFORM_PEAKS_PER_SECOND = 120
 MAX_WAVEFORM_PEAKS = 4_096
@@ -134,6 +135,60 @@ def _rhythm_events(onsets: np.ndarray, beat_frames: list[int]) -> dict:
     return {"beats": beats, "offbeats": offbeats}
 
 
+def _refine_rhythm_attacks(samples: np.ndarray, rhythm: dict) -> dict:
+    """Find the leading edge of tracked cues with a nearby audible rise."""
+    import numpy as np
+
+    block = round(0.002 * BEAT_SAMPLE_RATE)
+    seconds_per_block = block / BEAT_SAMPLE_RATE
+    count = samples.size // block
+    if count <= 15 or not (rhythm["beats"] or rhythm["offbeats"]):
+        return rhythm
+    blocks = samples[:count * block].reshape(count, block)
+    power = np.einsum("ij,ij->i", blocks, blocks, dtype=np.float64) / block
+    cumulative = np.concatenate(([0.0], np.cumsum(power)))
+
+    # Comparing 14 ms before with 16 ms after makes the rise insensitive to
+    # single zero crossings and to most fluctuations in a sustained note.
+    before_bins, after_bins = 7, 8
+    centers = np.arange(before_bins, count - after_bins)
+    before = np.sqrt(np.maximum(0, (cumulative[centers] - cumulative[centers - before_bins]) / before_bins))
+    after = np.sqrt(np.maximum(0, (cumulative[centers + after_bins] - cumulative[centers]) / after_bins))
+    rise = after - before
+    search_back = round(BEAT_ATTACK_MAX_LEAD / seconds_per_block)
+    search_ahead = round(0.010 / seconds_per_block)
+
+    refined = {}
+    for name, events in rhythm.items():
+        aligned = []
+        for time, strength in events:
+            anchor = round(time / seconds_per_block) - before_bins
+            first = max(0, anchor - search_back)
+            last = min(rise.size, anchor + search_ahead + 1)
+            if first < last:
+                candidates = np.arange(first, last)
+                proximity = 1 - 0.45 * np.abs(candidates - anchor) / search_back
+                peak = first + int(np.argmax(rise[first:last] * proximity))
+                floor, lift = before[peak], rise[peak]
+                if lift > max(SILENCE_PEAK * 12, floor * 0.47, 0.20 * after[first:last].max()):
+                    peak_block = peak + before_bins
+                    begin = peak_block - 6
+                    levels = np.sqrt(power[begin:peak_block + 7])
+                    # Rule out a normal peak of sustained backing audio.
+                    background = np.sqrt(power[max(0, begin - 10):begin].max())
+                    threshold = max(floor + 0.15 * lift, background * 1.04)
+                    crossings = np.flatnonzero((levels[:-1] <= threshold) & (levels[1:] > threshold))
+                    if crossings.size:
+                        # Use the preceding bins as a safety margin on a confirmed
+                        # rise, so a cut at the cue does not catch the first lobe.
+                        edge = max(0.0, (begin + int(crossings[0]) - 1) * seconds_per_block)
+                        if 0 < time - edge <= BEAT_ATTACK_MAX_LEAD and (not aligned or edge > aligned[-1][0]):
+                            time = edge
+            aligned.append([time, strength])
+        refined[name] = aligned
+    return refined
+
+
 def slice_rhythm(rhythm: dict, start: float, duration: float) -> dict:
     """Place the loaded soundtrack's rhythm cues on the marked excerpt clock."""
     end = start + duration
@@ -184,7 +239,8 @@ def analyze_rhythm(audio: Path, start: float, duration: float) -> dict:
         # The tracker can extend its grid into silence near an excerpt boundary.
         if max(nearby.max(), -nearby.min()) > SILENCE_PEAK:
             supported.append(int(frame))
-    return slice_rhythm(_rhythm_events(onset_envelope, supported), excerpt_offset, excerpt_end - excerpt_offset)
+    rhythm = _refine_rhythm_attacks(samples, _rhythm_events(onset_envelope, supported))
+    return slice_rhythm(rhythm, excerpt_offset, excerpt_end - excerpt_offset)
 
 
 def missing_model_files(model_path: Path) -> list[str]:

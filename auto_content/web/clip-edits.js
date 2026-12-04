@@ -3,6 +3,15 @@ export const clipFPS = 30;
 export const clipFrame = (seconds) => Math.round(seconds * clipFPS);
 export const clipDragType = "application/x-auto-content-clip";
 
+export function frameAlignedOut(start, end, shortest, longest) {
+  const first = Math.ceil(shortest * clipFPS - 1e-7);
+  const last = Math.floor(longest * clipFPS + 1e-7);
+  // Very short recordings can have no frame boundary inside their legal excerpt span.
+  if (first > last) return end;
+  const frame = Math.min(last, Math.max(first, clipFrame(end - start)));
+  return start + frame / clipFPS;
+}
+
 export function clipWithSource(cut, clip, placement = .5) {
   const room = Math.max(0, clip.duration - (cut.end - cut.start));
   return { ...cut, file: clip.id, source_start: Math.floor(placement * room * 1000) / 1000 };
@@ -51,6 +60,53 @@ export function fitClipPlan(cuts, footage, offset, duration) {
     fitted.at(-1).end = frames / clipFPS;
   }
   return fitted;
+}
+
+export function padClipPlan(cuts, start, songDuration) {
+  const first = floorFrames(start);
+  const origin = Math.max(0, start - first / clipFPS);
+  const plan = [];
+  addGap(plan, 0, first / clipFPS);
+  for (const cut of cuts) {
+    plan.push({ ...cut, start: (first + clipFrame(cut.start)) / clipFPS,
+      end: (first + clipFrame(cut.end)) / clipFPS });
+  }
+  addGap(plan, plan.at(-1).end, clipFrame(songDuration - origin) / clipFPS);
+  return { start: origin, cuts: plan };
+}
+
+function addGap(cuts, start, end) {
+  if (end > start) cuts.push({ file: null, start, end, source_start: 0 });
+}
+
+export function findPasteStart(start, length, occupied, end) {
+  if (!Number.isFinite(start) || !(length > 0)) return null;
+  for (const span of occupied.slice().sort((first, second) => first.start - second.start)) {
+    if (span.end <= start + timeTolerance) continue;
+    if (start + length <= span.start + timeTolerance) break;
+    start = span.end;
+  }
+  return start + length <= end + timeTolerance ? start : null;
+}
+
+export function pasteClipGroup(cuts, group, seconds, limit = cuts.at(-1)?.end) {
+  if (!group.length || !Number.isFinite(seconds) || !Number.isFinite(limit)) return null;
+  const shots = cuts.filter((cut) => cut.file !== null);
+  const start = findPasteStart(Math.max(0, clipFrame(seconds)), clipFrame(group.at(-1).end),
+    shots.map((cut) => ({ start: clipFrame(cut.start), end: clipFrame(cut.end) })), floorFrames(limit));
+  if (start === null) return null;
+  const inserted = group.map((cut) => ({ ...cut, start: (start + clipFrame(cut.start)) / clipFPS,
+    end: (start + clipFrame(cut.end)) / clipFPS }));
+  const selected = new Set(inserted);
+  const indices = [];
+  const plan = [];
+  for (const cut of [...shots, ...inserted].sort((first, second) => first.start - second.start)) {
+    addGap(plan, plan.at(-1)?.end ?? 0, cut.start);
+    if (selected.has(cut)) indices.push(plan.length);
+    plan.push(cut);
+  }
+  addGap(plan, plan.at(-1).end, cuts.at(-1).end);
+  return { plan, indices, time: start / clipFPS };
 }
 
 export function splitClipPlan(cuts, footage, seconds) {
@@ -122,6 +178,15 @@ export function insertClipAt(cuts, footage, seconds, clip, { fillGap = false } =
   }
   plan.push(...cuts.slice(index + 1));
   return { plan, index: inserted, time };
+}
+
+export function splitClipGaps(cuts, boundaries) {
+  const edges = boundaries.map((time) => clipFrame(time) / clipFPS).sort((first, second) => first - second);
+  return cuts.flatMap((cut) => {
+    if (cut.file !== null) return [cut];
+    const points = [cut.start, ...edges.filter((edge) => cut.start < edge && edge < cut.end), cut.end];
+    return points.slice(1).map((end, index) => ({ ...cut, start: points[index], end }));
+  });
 }
 
 function floorFrames(seconds) {
@@ -346,4 +411,35 @@ export function editClipPlan(cuts, footage, { type, index, side, indices }, delt
     source_start: right.file === null ? 0 : Math.max(0, right.source_start + amount / clipFPS) };
   if (sliding) plan[index] = { ...original, start: plan[leftIndex].end, end: plan[rightIndex].start };
   return result(plan, index, beat?.time, amount);
+}
+
+export function replaceClipSpan(picture, generated, footage) {
+  const first = Math.max(0, clipFrame(generated.start - picture.start));
+  const last = Math.min(clipFrame(picture.cuts.at(-1).end), first + clipFrame(generated.cuts.at(-1)?.end));
+  if (!(last > first)) throw new RangeError("The generated cuts must fit inside the song timeline.");
+
+  const durations = new Map(footage.map(({ id, duration }) => [id, duration]));
+  const before = [];
+  const after = [];
+  for (const cut of picture.cuts) {
+    const start = clipFrame(cut.start);
+    const end = clipFrame(cut.end);
+    if (end <= first) before.push(cut);
+    else if (start < first) before.push({ ...cut, end: first / clipFPS });
+
+    if (start >= last) after.push(cut);
+    else if (end > last) {
+      after.push({ ...cut, start: last / clipFPS, source_start: continuationStart(cut, last, durations.get(cut.file) ?? 0) });
+    }
+  }
+  const replacement = generated.cuts.flatMap((cut) => {
+    const start = first + clipFrame(cut.start);
+    const end = Math.min(last, first + clipFrame(cut.end));
+    return start < end ? [{ ...cut, start: start / clipFPS, end: end / clipFPS }] : [];
+  });
+  const cuts = [...before, ...replacement, ...after];
+  // Old and newly analyzed footage can use the same ID. Only the parked shots need relinking.
+  const parkedIndices = cuts.flatMap((cut, index) =>
+    cut.file !== null && (index < before.length || index >= before.length + replacement.length) ? [index] : []);
+  return { start: picture.start, cuts, parkedIndices };
 }

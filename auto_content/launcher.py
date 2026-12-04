@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from ntpath import isreserved
 from pathlib import Path, PureWindowsPath
@@ -79,6 +79,32 @@ def _desktop_webview(*, portable=False):
 
 def _mac_support_folder():
     return Path.home() / "Library" / "Application Support" / "Auto Content"
+
+
+@contextmanager
+def _mac_project_events(requests):
+    import objc
+    from AppKit import NSApplicationDelegateReplyFailure, NSApplicationDelegateReplySuccess
+    from webview.platforms.cocoa import BrowserView
+
+    def application_openFiles_(delegate, application, filenames):
+        accepted = False
+        if requests is not None:
+            for filename in filenames:
+                if isinstance(filename, str):
+                    path = Path(filename)
+                    if path.is_absolute() and path.suffix.lower() == ".acproject":
+                        requests.put_nowait(path)
+                        accepted = True
+        reply = NSApplicationDelegateReplySuccess if accepted else NSApplicationDelegateReplyFailure
+        application.replyToOpenOrPrint_(reply)
+
+    # AppKit dispatches Finder's open-files event to the delegate that pywebview installs.
+    objc.classAddMethods(BrowserView.AppDelegate, [objc.selector(application_openFiles_, signature=b"v@:@@")])
+    try:
+        yield
+    finally:
+        requests = None
 
 
 def _write_startup_log(stage, error):
@@ -236,6 +262,7 @@ class _DesktopBridge:
         self._project_requests = project_requests
         self._project_picker_open = threading.Event()
         self._export_directory = None
+        self._lyric_directory = None
 
     def pick(self, kind):
         if self._window is None or not isinstance(kind, str) or kind not in {"audio", "footage", "folder"}:
@@ -254,6 +281,9 @@ class _DesktopBridge:
         previous = self._project_path
         directory = previous.parent if previous else None
         name = previous.name if previous else "Untitled.acproject"
+        return self._choose_document_path(mode, directory, name, "acproject", "Auto Content projects", "Save Project")
+
+    def _choose_document_path(self, mode, directory, name, suffix, label, save_title):
         mac = _MACOS
         path = None
 
@@ -262,13 +292,13 @@ class _DesktopBridge:
             self._project_picker_open.set()
             try:
                 if mac and mode == self._webview.FileDialog.SAVE:
-                    path = _mac_save_file(directory, name, "acproject", "Save Project")
+                    path = _mac_save_file(directory, name, suffix, save_title)
                     return
                 paths = self._window.create_file_dialog(
                     mode,
                     directory=str(directory) if directory else "",
                     save_filename=name,
-                    file_types=("Auto Content projects (*.acproject)",),
+                    file_types=(f"{label} (*.{suffix})",),
                 )
                 if paths:
                     path = Path(paths[0])
@@ -280,9 +310,34 @@ class _DesktopBridge:
             choose()
         else:
             _on_window_thread(self._window, choose)
-        if path is not None and path.suffix.lower() != ".acproject":
-            raise ValueError("Choose an .acproject file.")
+        if path is not None and path.suffix.lower() != f".{suffix}":
+            raise ValueError(f"Choose an .{suffix} file.")
         return path
+
+    def export_lyric_group(self, identifier, fallback_style=None):
+        if self._window is None:
+            return None
+        name = self._session.lyric_group_export_name(identifier)
+        directory = self._lyric_directory or (self._project_path.parent if self._project_path else None)
+        path = self._choose_document_path(self._webview.FileDialog.SAVE, directory, name, "aclyrics",
+                                          "Auto Content lyrics", "Export Saved Lyrics")
+        if path is None:
+            return None
+        self._session.export_lyric_group_file(path, identifier, fallback_style)
+        self._lyric_directory = path.parent
+        return path.name
+
+    def import_lyric_group(self):
+        if self._window is None:
+            return None
+        directory = self._lyric_directory or (self._project_path.parent if self._project_path else None)
+        path = self._choose_document_path(self._webview.FileDialog.OPEN, directory, "", "aclyrics",
+                                          "Auto Content lyrics", "Import Saved Lyrics")
+        if path is None:
+            return None
+        result = self._session.import_lyric_group_file(path)
+        self._lyric_directory = path.parent
+        return result
 
     def project_name(self):
         return self._project_path.name if self._project_path else None
@@ -394,6 +449,19 @@ class _DesktopBridge:
             raise ValueError("Choose an .mp4 file for the export.")
         token = self._session.register_export_destination(path)
         self._export_directory = path.parent
+        return token
+
+    def choose_batch_export_folder(self):
+        if self._window is None:
+            return None
+        directory = self._export_directory or self._session.output_dir
+        paths = self._window.create_file_dialog(self._webview.FileDialog.FOLDER, directory=str(directory))
+        if not paths:
+            return None
+        folder = Path(paths[0])
+        project_name = self._project_path.stem if self._project_path else "Untitled"
+        token = self._session.register_batch_export_folder(folder, project_name)
+        self._export_directory = folder
         return token
 
     def reveal(self, identifier):
@@ -601,7 +669,7 @@ def _window(webview, server, session, project_requests=None):
     webview.settings["ALLOW_DOWNLOADS"] = True
     bridge = _DesktopBridge(webview, session, project_requests)
     bridge._window = webview.create_window(
-        "Auto Content", server.origin, width=1400, height=920, min_size=(960, 680), js_api=bridge,
+        "Auto Content", server.origin, width=1400, height=920, min_size=(1054, 680), js_api=bridge,
     )
     bridge._window.events.loaded += bridge.register_media_drops
     bridge._window.events.closing += _DraftClose(bridge._window, bridge._project_picker_open).on_closing
@@ -651,11 +719,14 @@ def main(argv=None):
                     return 0
                 cleanup.callback(channel.close)
                 requests = channel.queue
-            elif not args.headless and args.project is not None:
+            elif not args.headless and (_MACOS or args.project is not None):
                 requests = Queue()
-                requests.put_nowait(args.project)
+                if args.project is not None:
+                    requests.put_nowait(args.project)
             stage = "desktop runtime"
             webview = None if args.headless else _desktop_webview()
+            if _MACOS and requests is not None:
+                cleanup.enter_context(_mac_project_events(requests))
             stage = "application data"
             if _MACOS:
                 data_dir = data_dir or _mac_support_folder()

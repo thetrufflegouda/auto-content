@@ -151,5 +151,5 @@ export function createFootagePreview(mount) {
     }
   }
 
-  return { picture, set, render };
+  return { picture, set, render, dispose: () => observer.disconnect() };
 }

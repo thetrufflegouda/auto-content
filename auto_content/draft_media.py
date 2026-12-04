@@ -106,6 +106,37 @@ def _matching_original(asset, *, verify_hash):
     return {**asset, "path": str(path), "signature": signature}
 
 
+def unchanged_plan_assets(plan):
+    """Use recorded file identities on the interactive path; leave relinking to the worker."""
+    assets = {key: match for key, asset in plan["assets"].items()
+              if (match := _matching_original(asset, verify_hash=False)) is not None}
+    if any(cut["file"] is not None and cut["file"] not in assets for cut in plan["cuts"]):
+        return None
+    return assets
+
+
+def draft_analysis_result(plan, source, assets, section=None, warnings=None):
+    warnings = list(warnings or ())
+    footage = [{**item, "name": Path(assets[item["id"]]["path"]).name}
+               for item in plan["footage"] if item["id"] in assets]
+    paths = {item["id"]: assets[item["id"]]["path"] for item in footage}
+    if len(footage) < len(plan["footage"]):
+        warnings.append("Unavailable footage outside the saved cuts was left out of this edit's footage choices.")
+    return {
+        "audio": {"name": Path(source["audio"]).name}, "footage": footage, "cuts": plan["cuts"],
+        "start": plan["start"], "duration": plan["duration"], "cutStart": plan["cutStart"],
+        "sectionId": section["id"] if section is not None else plan["sectionId"],
+        "sectionRevision": section["revision"] if section is not None else plan["sectionRevision"],
+        "beats": plan["beats"], "waveform": plan["waveform"],
+        "words": section["words"] if section is not None else [],
+        "lines": section["lines"] if section is not None else [], "warnings": warnings,
+        "sources": {
+            **source, "footage": paths, "footageSignatures": {key: assets[key]["signature"] for key in paths},
+            "footageFingerprints": {key: assets[key]["fingerprint"] for key in paths if "fingerprint" in assets[key]},
+        },
+    }
+
+
 def restore_plan_assets(assets, cuts, candidates=()):
     """Resolve used media by file identity or exact content and retain available unused items."""
     used = {cut["file"] for cut in cuts if cut["file"] is not None}

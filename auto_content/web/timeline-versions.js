@@ -1,18 +1,31 @@
-export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activate,
+export function createTimelineVersions({ api, saveEdit, saveDraft, activate,
   markChanged = () => {}, confirmDelete, setBusy, readySong, pause, message }) {
   const $ = (id) => document.getElementById(id);
   const panel = $("versions-panel");
   const list = $("versions-list");
   const trigger = $("versions-open");
+  const activeTitle = $("active-draft-name");
   const close = $("versions-close");
   const add = $("versions-add");
-  const legacy = $("batch-open");
   const notice = $("versions-status");
   let catalog = null;
   let pending = null;
   let renaming = null;
   let working = false;
   let loading = 0;
+  let previewScope = null;
+  const thumbnailStrips = new Map();
+
+  function cancelPreviewScope(id) {
+    if (id) void api("/api/previews/cancel", { id }).catch(() => {});
+  }
+
+  function setActiveName(name) {
+    const title = name || "Draft 1";
+    if (activeTitle.textContent === title) return;
+    activeTitle.textContent = title;
+    activeTitle.title = title;
+  }
 
   function button(label, action, className = "") {
     const control = document.createElement("button");
@@ -24,8 +37,17 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
     return control;
   }
 
-  function footageStrip(footage) {
+  function releaseImages({ images }) {
+    for (const image of images) image.removeAttribute("src");
+  }
+
+  function footageStrip(number, footage) {
+    const cached = thumbnailStrips.get(number);
+    if (cached?.footage === footage) return cached.thumbnails;
+    if (cached) releaseImages(cached);
     const thumbnails = document.createElement("ul");
+    const images = [];
+    const request = loading;
     thumbnails.className = "version-footage";
     thumbnails.setAttribute("aria-label", "Used clips");
     for (const clip of footage) {
@@ -33,16 +55,21 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
       tile.title = clip.name;
       if (clip.thumbnailUrl) {
         const image = document.createElement("img");
-        image.src = clip.thumbnailUrl;
         image.alt = clip.name;
         image.loading = "lazy";
-        image.addEventListener("error", () => { tile.textContent = clip.name; }, { once: true });
+        image.decoding = "async";
+        image.addEventListener("error", () => {
+          if (panel.open && request === loading) tile.textContent = clip.name;
+        }, { once: true });
+        image.src = previewScope ? `${clip.thumbnailUrl}?previewScope=${encodeURIComponent(previewScope)}` : clip.thumbnailUrl;
+        images.push(image);
         tile.append(image);
       } else {
         tile.textContent = clip.name;
       }
       thumbnails.append(tile);
     }
+    thumbnailStrips.set(number, { footage, thumbnails, images });
     return thumbnails;
   }
 
@@ -66,6 +93,7 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
       if (revision === null) throw new Error("Save the current draft before renaming a version.");
       const result = await api("/api/versions/rename", { revision, version: number, name });
       catalog.versions.find((draft) => draft.number === result.number).name = result.name;
+      if (catalog.active === number) setActiveName(result.name);
       markChanged(revision);
       message(notice, "");
     } catch (error) {
@@ -155,10 +183,11 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
 
   function showPaths(summary, create) {
     const names = pending.paths.map((path) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path);
-    summary.textContent = names.length > 2 ? names.slice(0, 2).join(", ") + " +" + (names.length - 2) : names.join(", ");
+    summary.textContent = names.length > 2 ? names.slice(0, 2).join(", ") + " +" + (names.length - 2)
+      : names.join(", ") || "Optional footage";
     summary.title = pending.paths.join("\n");
-    summary.hidden = !names.length;
-    create.disabled = working || !readySong() || !names.length;
+    summary.hidden = !names.length && !window.pywebview?.api?.pick;
+    create.disabled = working || !readySong();
   }
 
   function addPaths(paths) {
@@ -187,7 +216,21 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
   function pendingCard(number) {
     const { item, heading } = card(number);
     item.dataset.versionNumber = String(number);
-    heading.append(button("Cancel", () => {
+    const name = document.createElement("input");
+    name.type = "text";
+    name.className = "version-name-input";
+    name.maxLength = 120;
+    name.value = pending.name;
+    name.placeholder = "Draft " + number;
+    name.disabled = working;
+    name.setAttribute("aria-label", "New draft name");
+    name.addEventListener("input", () => { pending.name = name.value; });
+    name.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      void createDraft();
+    });
+    heading.replaceChildren(name, button("Cancel", () => {
       pending = null;
       message(notice, "");
       draw();
@@ -208,7 +251,7 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
     } else {
       const field = document.createElement("input");
       field.type = "text";
-      field.placeholder = "Local clip or folder paths";
+      field.placeholder = "Optional clip or folder paths";
       field.setAttribute("aria-label", "Local footage paths separated by |");
       field.value = pending.paths.join(" | ");
       field.disabled = working;
@@ -232,8 +275,7 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
   }
 
   function draw() {
-    close.disabled = working;
-    legacy.disabled = working;
+    if (!panel.open) return;
     add.disabled = working || !catalog || Boolean(pending);
     const cards = [];
     for (const { number, footage, name } of catalog?.versions ?? []) {
@@ -257,7 +299,7 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
         actions.append(open, remove);
         heading.append(actions);
       }
-      if (footage.length) item.append(footageStrip(footage));
+      if (footage.length) item.append(footageStrip(number, footage));
       cards.push(item);
     }
     if (pending && catalog) cards.push(pendingCard(Math.max(...catalog.versions.map(({ number }) => number)) + 1));
@@ -265,6 +307,7 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
   }
 
   async function openPanel() {
+    if (panel.open || working) return;
     const request = ++loading;
     pause();
     panel.showModal();
@@ -274,9 +317,15 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
     message(notice, "Loading versions…");
     try {
       if (!await saveEdit()) throw new Error("Save the current draft before opening its versions.");
-      const result = await api("/api/versions");
       if (!panel.open || request !== loading) return;
+      const result = await api("/api/versions?previewScope=1");
+      if (!panel.open || request !== loading) {
+        cancelPreviewScope(result.previewScope);
+        return;
+      }
+      previewScope = result.previewScope;
       catalog = result;
+      setActiveName(catalog.versions.find(({ number }) => number === catalog.active)?.name || "Draft " + catalog.active);
       message(notice, "");
       draw();
     } catch (error) {
@@ -286,7 +335,6 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
 
   async function changeDraft(action, stage) {
     if (working || !catalog) return;
-    let changed = false;
     working = true;
     setBusy(true);
     draw();
@@ -295,43 +343,57 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
       const revision = await saveDraft();
       if (revision === null) throw new Error("Save the current draft before changing versions.");
       await action(revision);
-      changed = true;
+      pending = catalog = null;
+      dismissPanel();
     } catch (error) {
       message(notice, error.message, true);
     } finally {
-      if (!changed) {
-        working = false;
-        setBusy(false);
-        draw();
-      }
+      working = false;
+      setBusy(false);
+      draw();
     }
   }
 
   function createDraft() {
-    const song = readySong();
-    if (!pending?.paths.length || !song) return;
-    const footage = pending.paths;
-    return changeDraft(async (revision) => {
-      const prepared = await runJob("/api/versions/prepare", { revision, songId: song.id, footage },
-        (stage) => message(notice, stage));
-      if (!prepared?.id) throw new Error("The draft preview could not be prepared.");
-      await activate("/api/versions/create", { revision, analysisId: prepared.id });
-    }, "Creating draft…");
+    if (!pending || !readySong()) return;
+    const { paths: footage, name: value } = pending;
+    const name = value.trim();
+    return changeDraft((revision) => activate("/api/versions/create", { revision, footage, ...(name && { name }) }),
+      "Creating draft…");
   }
 
   function openDraft(version) {
     return changeDraft((revision) => activate("/api/versions/open", { revision, version }), "Opening draft…");
   }
 
+  function releasePanel() {
+    loading += 1;
+    cancelPreviewScope(previewScope);
+    previewScope = null;
+    renaming = null;
+    list.replaceChildren();
+    for (const cached of thumbnailStrips.values()) releaseImages(cached);
+    thumbnailStrips.clear();
+    if (!working) catalog = null;
+  }
+
+  function dismissPanel() {
+    if (!panel.open) return;
+    panel.close();
+    releasePanel();
+  }
+
   trigger.addEventListener("click", () => void openPanel());
-  close.addEventListener("click", () => panel.close());
-  panel.addEventListener("cancel", (event) => { if (working) event.preventDefault(); });
-  add.addEventListener("click", () => {
-    pending = { paths: [] };
-    draw();
-    list.lastElementChild.querySelector(".version-drop button:not(:disabled), input")?.focus();
+  close.addEventListener("click", dismissPanel);
+  panel.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    dismissPanel();
   });
-  legacy.addEventListener("click", () => panel.close(), { capture: true });
+  add.addEventListener("click", () => {
+    pending = { paths: [], name: "" };
+    draw();
+    list.lastElementChild.querySelector(".version-name-input")?.focus();
+  });
 
   function dropTarget(event) {
     return event.target.closest?.(".version-card[data-version-number]");
@@ -364,5 +426,5 @@ export function createTimelineVersions({ api, runJob, saveEdit, saveDraft, activ
     if (panel.open && detail?.versionNumber === number) addPaths(detail.paths);
   });
 
-  return { setBusy: (value) => { trigger.disabled = value; } };
+  return { setActiveName, setBusy: (value) => { trigger.disabled = value; } };
 }

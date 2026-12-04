@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .draft_media import media_fingerprint, media_signature as _media_signature
-from .draft_media import require_footage_signatures, restore_plan_assets
+from .draft_media import draft_analysis_result, require_footage_signatures, restore_plan_assets
 
 
 AUDIO_SUFFIXES = frozenset({
@@ -127,21 +127,28 @@ def _catalog_footage(request):
             "acceptedPaths": accepted, "warnings": warnings}
 
 
-def _thumbnail(request):
-    from .render import _run
+def _thumbnail(request, *, run=None):
+    if run is None:
+        from .render import _run as run
 
     clip = _local_path(request["source"])
     signature = tuple(request["sourceSignature"])
     if clip != Path(request["source"]) or _media_signature(clip) != signature:
         raise ValueError("The clip changed after it was imported.")
     output = Path(request["output"])
-    seek = min(request["sourceDuration"] / 4, 1)
-    for time in (seek, 0):
-        _run([
+    source_time = request.get("sourceTime")
+    if source_time is None:
+        seek_times = (min(request["sourceDuration"] / 4, 1), 0)
+        bounds = "256:160"
+    else:
+        seek_times = (source_time, max(0, source_time - .1))
+        bounds = "w='min(iw,256)':h='min(ih,256)'"
+    for time in seek_times:
+        run([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
             "-filter_threads", "1", "-protocol_whitelist", "file", "-threads", "1",
             "-ss", f"{time:.6f}", "-i", str(clip), "-map", "0:V:0", "-frames:v", "1",
-            "-vf", "scale=256:160:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+            "-vf", f"scale={bounds}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
             "-c:v", "mjpeg", "-threads:v", "1", "-q:v", "4", "-f", "image2", "-update", "1", str(output),
         ])
         if output.is_file():
@@ -204,7 +211,7 @@ def _load_song(request):
 
 
 def _preview_clip(request):
-    from .clip_remux import encode_clip_preview, try_clip_remux, try_encode_clip_window
+    from .clip_remux import can_play_original, encode_clip_preview, try_clip_remux, try_encode_clip_window
     from .render import probe
 
     _stage("Reading the selected footage")
@@ -227,6 +234,11 @@ def _preview_clip(request):
         duration = media["video_duration"]
         if not media["video"] or not math.isfinite(duration) or duration <= 0:
             raise ValueError("The selected footage needs a readable video track with a positive duration.")
+
+    if not request.get("forceEncode", False) and can_play_original(clip, duration):
+        if _media_signature(clip) != signature:
+            raise ValueError("The selected footage changed during playback preparation. Request its preview again.")
+        return {"duration": duration, "sourceStart": 0, "previewDuration": duration, "previewMode": "direct"}
 
     copied = False
     source_start, preview_duration = 0.0, duration
@@ -297,14 +309,8 @@ def _restore_draft_analysis(request):
     replacement = request.get("replacementFootage")
     candidates = _media_paths(replacement, warnings) if replacement else ()
     assets = restore_plan_assets(plan["assets"], plan["cuts"], candidates)
-    footage = [
-        {**item, "name": Path(assets[item["id"]]["path"]).name}
-        for item in plan["footage"] if item["id"] in assets
-    ]
-    paths = {item["id"]: assets[item["id"]]["path"] for item in footage}
-    signatures = {key: assets[key]["signature"] for key in paths}
     used = {cut["file"] for cut in plan["cuts"] if cut["file"] is not None}
-    require_footage_signatures({paths[key]: signatures[key] for key in used}, changed=(
+    require_footage_signatures({assets[key]["path"]: assets[key]["signature"] for key in used}, changed=(
         "Draft footage '{name}' changed while opening. Try again with a finished copy of the original clip."
     ))
     try:
@@ -312,25 +318,10 @@ def _restore_draft_analysis(request):
             raise ValueError(changed_audio)
     except OSError as error:
         raise ValueError(changed_audio) from error
-    if len(footage) < len(plan["footage"]):
-        warnings.append("Unavailable footage outside the saved cuts was left out of this edit's footage choices.")
-
-    result = {
-        "audio": {"name": audio.name}, "footage": footage, "cuts": plan["cuts"],
-        "start": plan["start"], "duration": plan["duration"], "cutStart": plan["cutStart"],
-        "sectionId": section["id"] if section is not None else plan["sectionId"],
-        "sectionRevision": section["revision"] if section is not None else plan["sectionRevision"],
-        "beats": plan["beats"], "waveform": plan["waveform"],
-        "words": section["words"] if section is not None else [],
-        "lines": section["lines"] if section is not None else [], "warnings": warnings,
-        "sources": {
-            **source, "audio": str(audio), "audioSignature": audio_signature,
-            "footage": paths, "footageSignatures": signatures,
-            "footageFingerprints": {key: assets[key]["fingerprint"] for key in paths if "fingerprint" in assets[key]},
-        },
-    }
+    result = draft_analysis_result(plan, {**source, "audio": str(audio), "audioSignature": audio_signature},
+                                   assets, section, warnings)
     if replacement:
-        result["restoredFootage"] = list(dict.fromkeys(paths.values()))
+        result["restoredFootage"] = list(dict.fromkeys(result["sources"]["footage"].values()))
     return result
 
 
@@ -354,8 +345,6 @@ def _analyze(request):
 
     _stage("Checking the soundtrack recording")
     fingerprint, signature = _fingerprint(audio)
-    if request.get("versionFingerprint", fingerprint) != fingerprint:
-        raise ValueError("The soundtrack changed after this draft was saved. Reopen the original recording.")
     start = request["start"]
     duration = request["duration"]
     warnings = []
@@ -454,18 +443,13 @@ def _analyze(request):
                 warnings.append("No lyrics were detected in this excerpt.")
 
         if not lyrics_only and not manual_video:
-            version_starts = request.get("versionCutStarts")
-            if version_starts is not None:
-                _stage("Assigning footage to the current cut timing")
-                cuts = assign_cut_plan(footage, duration, version_starts, seed=settings["seed"])
-            else:
-                _stage("Building the editable cut sequence")
-                previous_cuts = request.get("previousCuts")
-                cuts = build_cut_plan(footage, duration, beats, settings["every"], seed=settings["seed"],
-                                      cut_rhythm=settings.get("cutRhythm", "fixed"), rhythm=rhythm,
-                                      previous_cuts=previous_cuts)
-                if previous_cuts is not None and cut_frames(cuts) == cut_frames(previous_cuts):
-                    warnings.append("The available footage and cut timing leave no different shot to use.")
+            _stage("Building the editable cut sequence")
+            previous_cuts = request.get("previousCuts")
+            cuts = build_cut_plan(footage, duration, beats, settings["every"], seed=settings["seed"],
+                                  cut_rhythm=settings.get("cutRhythm", "fixed"), rhythm=rhythm,
+                                  previous_cuts=previous_cuts)
+            if previous_cuts is not None and cut_frames(cuts) == cut_frames(previous_cuts):
+                warnings.append("The available footage and cut timing leave no different shot to use.")
 
     if manual_video:
         cuts = [{"file": None, "source_start": 0, "start": 0, "end": _excerpt_frames(duration) / FPS}]
@@ -511,16 +495,21 @@ def _render(request):
 
     audio = _local_path(request["audio"])
     signature = _media_signature(audio)
-    if signature != tuple(request["audioSignature"]):
+    if signature != tuple(request.get("audioSignature", ())):
         fingerprint, signature = _fingerprint(audio)
         if fingerprint != request["fingerprint"]:
             raise ValueError("The soundtrack changed after analysis. Reopen the original recording or analyze it again.")
+    cuts = request["cuts"]
     footage_signatures = request.get("footageSignatures")
+    if "projectAssets" in request:
+        restored = restore_plan_assets(request["projectAssets"], cuts)
+        cuts = [{**cut, "file": restored[cut["file"]]["path"]} if cut["file"] is not None else cut for cut in cuts]
+        footage_signatures = {asset["path"]: asset["signature"] for asset in restored.values()}
 
     def verify_footage():
         if footage_signatures is not None:
             require_footage_signatures(
-                {cut["file"]: footage_signatures.get(cut["file"], ()) for cut in request["cuts"]
+                {cut["file"]: footage_signatures.get(cut["file"], ()) for cut in cuts
                  if cut["file"] is not None},
                 changed="The footage '{name}' is missing or changed. Reopen the draft or generate the cuts again.",
             )
@@ -529,7 +518,8 @@ def _render(request):
     _stage("Rendering the edited timeline")
     render_video(
         audio, request["start"], request["duration"],
-        request["cuts"], request["words"], request["settings"], Path(request["output"]),
+        cuts, request["words"], request["settings"], Path(request["output"]),
+        caption_frames=request.get("captionFrames"),
     )
     if _media_signature(audio) != signature:
         raise ValueError("The soundtrack changed while rendering. Try again with a finished copy.")

@@ -3,14 +3,18 @@ import json
 import math
 import random
 import re
+import shutil
 import subprocess
 import unicodedata
 from bisect import bisect_left, bisect_right
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import cycle, groupby, pairwise, permutations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .caption_style import CaptionAppearance, font_family as normalize_font_family
+from .fonts import caption_font_files
 from .media_tools import media_program
 from .footage_style import footage_filters
 
@@ -31,7 +35,7 @@ def _local_path(path: Path) -> Path:
     return path
 
 
-def _run(command: list[str], input_data: bytes | None = None) -> bytes:
+def _run(command: list[str], input_data: bytes | None = None, *, cwd: Path | None = None) -> bytes:
     try:
         result = subprocess.run(
             [media_program(command[0]), *command[1:]],
@@ -39,6 +43,7 @@ def _run(command: list[str], input_data: bytes | None = None) -> bytes:
             capture_output=True,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            cwd=cwd,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"{command[0]} is unavailable. Check the FFmpeg setup.") from exc
@@ -421,19 +426,39 @@ def _ass_script(width: int, height: int, *styles: str) -> list[str]:
     ]
 
 
-def _ass_filter(script: list[str]) -> str:
+@contextmanager
+def _caption_font_directory(words, settings):
+    paths = ()
+    if words and settings["captions"] != "off":
+        families = {settings.get("font", "default")}
+        families.update(word.get("styleOverride", {}).get("font", "default") for word in words)
+        paths = caption_font_files(families)
+    if not paths:
+        yield None
+        return
+    with TemporaryDirectory(prefix="auto-content-captions-") as scratch:
+        directory = Path(scratch)
+        for index, path in enumerate(paths):
+            shutil.copyfile(path, directory / f"{index}{path.suffix}")
+        yield directory
+
+
+def _ass_filter(script: list[str], font_directory: Path | None = None) -> str:
     payload = base64.b64encode(("\n".join(script) + "\n").encode("utf-8")).decode("ascii")
     # Use FFmpeg's own data protocol so subtitles never need a temporary file.
-    return rf"subtitles='data\:text/plain;base64,{payload}'"
+    # Both FFmpeg calls run inside the staged font directory, so paths do not enter the filter syntax.
+    fonts = ":fontsdir=." if font_directory is not None else ""
+    return rf"subtitles='data\:text/plain;base64,{payload}'{fonts}"
 
 
 def _measure_word_ink(
     phrases, font_family: str, bold: int, appearance: CaptionAppearance | None = None,
+    *, font_directory: Path | None = None,
 ) -> dict[str, tuple[int, int, int, int]]:
     """Measure the chosen font through the same libass renderer as the output."""
     tokens = list(dict.fromkeys(token for phrase in phrases for word in phrase for token in word.text.split()))
     geometry = _ink_geometry(font_family, bold, appearance)
-    measured = _measure_caption_samples((token, geometry) for token in tokens)
+    measured = _measure_caption_samples(((token, geometry) for token in tokens), font_directory=font_directory)
     return {token: measured[token, geometry] for token in tokens}
 
 
@@ -443,7 +468,7 @@ def _ink_geometry(font_family: str, bold: int, appearance: CaptionAppearance | N
     return font_family, bold, appearance.stretch_x, appearance.stretch_y, appearance.tracking
 
 
-def _measure_caption_samples(samples):
+def _measure_caption_samples(samples, *, font_directory: Path | None = None):
     samples = list(dict.fromkeys(samples))
     size, origin = _JUSTIFY_MEASURE_SIZE, _JUSTIFY_MEASURE_ORIGIN
     width = min(16_384, max(128, math.ceil(max((len(text) + 2) * size * 2 * g[2] for text, g in samples))))
@@ -452,19 +477,21 @@ def _measure_caption_samples(samples):
     names = {geometry: f"Measure{index}" for index, geometry in enumerate(geometries)}
     styles = [
         f"Style: {names[geometry]},{family},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
-        f"{bold},0,0,0,{100 * sx:.2f},{100 * sy:.2f},{tracking * size * sx:.2f},0,1,0,0,7,0,0,0,1"
-        for geometry in geometries for family, bold, sx, sy, tracking in (geometry,)
+        f"{bold},0,0,0,{100 * sx:.2f},{100 * sy:.2f},0,0,1,0,0,7,0,0,0,1"
+        for geometry in geometries for family, bold, sx, sy, _ in (geometry,)
     ]
     script = _ass_script(width, height, *styles)
-    tags = rf"{{\an7\q2\pos({origin},{origin})}}"
     for index, (token, geometry) in enumerate(samples):
+        # ASS style spacing clamps negative values. Apply the same override used to draw captions.
+        tracking = geometry[-1]
+        tags = rf"{{\an7\q2\pos({origin},{origin}){_ass_tracking(size, tracking)}}}"
         script.append(_dialogue(index * 100, (index + 1) * 100, tags + token, style=names[geometry]))
-    graph = f"[0:v]{_ass_filter(script)},bbox=min_val=32,metadata=mode=print:file=-[bounds]"
+    graph = f"[0:v]{_ass_filter(script, font_directory)},bbox=min_val=32,metadata=mode=print:file=-[bounds]"
     metadata = _run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
         "-i", f"color=black:s={width}x{height}:r=1:d={len(samples)}",
         "-/filter_complex", "pipe:0", "-map", "[bounds]", "-f", "null", "-",
-    ], graph.encode("utf-8")).decode("utf-8")
+    ], graph.encode("utf-8"), cwd=font_directory).decode("utf-8")
     ink = {}
     records = re.findall(
         r"frame:\d+\s+pts:(\d+)\s+pts_time:[^\n]+\s+"
@@ -631,6 +658,10 @@ def _ass_color(color: str) -> str:
     return f"&H{color[5:7]}{color[3:5]}{color[1:3]}&"
 
 
+def _ass_tracking(size, tracking):
+    return rf"\fsp{size * tracking:.2f}" if tracking else ""
+
+
 def _styled_caption_layers(x, y, *, size, clip, appearance, age, fill, raster_limit=1920):
     progress = min(1, max(0, age / appearance.motion_duration))
     eased = 1 - (1 - progress) ** 3
@@ -649,11 +680,10 @@ def _styled_caption_layers(x, y, *, size, clip, appearance, age, fill, raster_li
     if opacity <= 0:
         return
 
-    # \fsp, like the rendered font advance, is measured after the horizontal glyph scaling.
+    # libass applies the horizontal scale to both glyphs and spacing.
     glyph = (
         rf"\an7\q2\fs{size}\fscx{100 * appearance.stretch_x * scale:.2f}"
-        rf"\fscy{100 * appearance.stretch_y * scale:.2f}"
-        rf"\fsp{size * appearance.tracking * appearance.stretch_x * scale:.2f}\clip({clip})"
+        rf"\fscy{100 * appearance.stretch_y * scale:.2f}{_ass_tracking(size, appearance.tracking)}\clip({clip})"
     )
     outline = min(raster_limit, size * appearance.outline * scale)
 
@@ -756,8 +786,7 @@ def _styled_caption_events(phrase, next_start, settings, ink, font_size, box, ap
 
 def _default_caption_viewport(width: int, height: int, vertical: bool) -> tuple[int, int, int, int]:
     if vertical:
-        # Padded intersection of the Instagram Reels and TikTok LTR In-Feed safe zones.
-        return 140, 289, 760, 1228
+        return 230, 490, 850, 1430
     margin_x, margin_y = round(width * 0.09), round(height * 0.13)
     return margin_x, margin_y, width - margin_x, height - margin_y
 
@@ -975,7 +1004,9 @@ def _mixed_caption_events(phrase, next_start, settings, ink, font_size, box, loo
                     )
 
 
-def _mixed_subtitle_layers(words, duration, settings, width, height, *, canvas=None, canvas_origin=None, padding=0):
+def _mixed_subtitle_layers(
+    words, duration, settings, width, height, *, canvas=None, canvas_origin=None, padding=0, font_directory=None,
+):
     phrases = _caption_phrases(words, duration, settings)
     if not phrases:
         return {}
@@ -988,24 +1019,22 @@ def _mixed_subtitle_layers(words, duration, settings, width, height, *, canvas=N
         word.index: _read_word_look(settings, words[word.index].get("styleOverride", {}), base, project_size, width, height)
         for phrase in phrases for word in phrase
     }
-    native_indices = set()
-    uses_native = base is None and settings.get("layout", "center") != "justify" and settings.get("lineSpacing") is None
-    if uses_native and any(look.paragraph != (None, None) for look in looks.values()):
-        native_indices = {
-            index for index, phrase in enumerate(phrases)
-            if not _has_word_style_change(settings, (words[word.index] for word in phrase))
-        }
-    native = _subtitle_style_and_events(
+    # A separated word should leave unrelated phrases on their usual renderer.
+    project_indices = {
+        index for index, phrase in enumerate(phrases)
+        if not _has_word_style_change(settings, (words[word.index] for word in phrase))
+    }
+    project_subtitles = _subtitle_style_and_events(
         phrases, duration, settings, width, height, canvas=canvas, canvas_origin=canvas_origin, padding=padding,
-        indices=native_indices,
-    ) if native_indices else None
+        indices=project_indices, font_directory=font_directory,
+    ) if project_indices else None
     width, height = canvas or (width, height)
     samples = {
         (word.index, text): (text, looks[word.index].ink_geometry)
-        for index, phrase in enumerate(phrases) if index not in native_indices
+        for index, phrase in enumerate(phrases) if index not in project_indices
         for word in phrase for text in word.text.split()
     }
-    measured = _measure_caption_samples(samples.values()) if samples else {}
+    measured = _measure_caption_samples(samples.values(), font_directory=font_directory) if samples else {}
     ink = {key: tuple(edge * looks[key[0]].size_ratio for edge in measured[sample])
            for key, sample in samples.items()}
 
@@ -1019,13 +1048,13 @@ def _mixed_subtitle_layers(words, duration, settings, width, height, *, canvas=N
     # The texture filters operate on complete alpha layers. Draw each distinct pair
     # in the order it first appears without repeating caption layout or timing.
     events = {look.texture: [] for look in looks.values()}
-    if native:
-        style, lines = native
+    if project_subtitles:
+        style, lines = project_subtitles
         styles.append(style)
         texture = settings.get("textBlur", 0), settings.get("textGrain", 0)
         events.setdefault(texture, []).extend(lines)
     for index, phrase in enumerate(phrases):
-        if index in native_indices:
+        if index in project_indices:
             continue
         next_start = phrases[index + 1][0].start if index + 1 < len(phrases) else duration
         if phrase[-1].start > next_start:
@@ -1033,7 +1062,7 @@ def _mixed_subtitle_layers(words, duration, settings, width, height, *, canvas=N
         for texture, event in _mixed_caption_events(phrase, next_start, settings, ink, font_size, box, looks, font_styles):
             events[texture].append(event)
     return {
-        texture: _ass_filter(_ass_script(width, height, *styles) + lines)
+        texture: _ass_filter(_ass_script(width, height, *styles) + lines, font_directory)
         for texture, lines in events.items() if lines
     }
 
@@ -1048,6 +1077,7 @@ def _subtitle_filter(
     canvas: tuple[int, int] | None = None,
     canvas_origin: tuple[int, int] | None = None,
     padding: int = 0,
+    font_directory: Path | None = None,
 ) -> str:
     mode = settings["captions"]
     if mode == "off":
@@ -1057,13 +1087,15 @@ def _subtitle_filter(
         return ""
     style, lines = _subtitle_style_and_events(
         phrases, duration, settings, width, height, canvas=canvas, canvas_origin=canvas_origin, padding=padding,
+        font_directory=font_directory,
     )
     play_width, play_height = canvas or (width, height)
-    return _ass_filter(_ass_script(play_width, play_height, style) + lines)
+    return _ass_filter(_ass_script(play_width, play_height, style) + lines, font_directory)
 
 
 def _subtitle_style_and_events(
     phrases, duration, settings, width, height, *, canvas=None, canvas_origin=None, padding=0, indices=None,
+    font_directory=None,
 ):
     mode = settings["captions"]
     vertical = settings["aspect"] == "9:16"
@@ -1117,7 +1149,8 @@ def _subtitle_style_and_events(
         f"{margin_right},{vertical_margin},1"
     )
     selected = [(index, phrase) for index, phrase in enumerate(phrases) if indices is None or index in indices]
-    ink = (_measure_word_ink([phrase for _, phrase in selected], font_family, bold, appearance)
+    ink = (_measure_word_ink([phrase for _, phrase in selected], font_family, bold, appearance,
+                             font_directory=font_directory)
            if positioned or reveal or appearance else {})
     events = []
     for index, phrase in selected:
@@ -1222,16 +1255,17 @@ def _caption_box(
 
 
 def _caption_filters(
-    video_filter: str, words: list[dict], duration: float, settings: dict, width: int, height: int
+    video_filter: str, words: list[dict], duration: float, settings: dict, width: int, height: int,
+    *, font_directory: Path | None = None,
 ) -> list[str]:
     if settings["captions"] == "off" or not words:
         return [f"{video_filter}[picture]"]
     if any(word.get("styleOverride") for word in words) and _has_word_style_change(settings, words):
-        return _mixed_caption_filters(video_filter, words, duration, settings, width, height)
+        return _mixed_caption_filters(video_filter, words, duration, settings, width, height, font_directory=font_directory)
     lyric_box = settings.get("lyricBox")
     blur, grain = settings.get("textBlur", 0), settings.get("textGrain", 0)
     if lyric_box is None and not blur and not grain:
-        subtitles = _subtitle_filter(words, duration, settings, width, height)
+        subtitles = _subtitle_filter(words, duration, settings, width, height, font_directory=font_directory)
         if subtitles:
             video_filter += f",{subtitles}"
         return [f"{video_filter}[picture]"]
@@ -1242,7 +1276,7 @@ def _caption_filters(
     padding = min(max(10, math.ceil(3 * blur_limit) + 6), (short_side - 2) // 4) if lyric_box is not None else 0
     subtitles = _subtitle_filter(
         words, duration, settings, width, height, canvas=(box_width, box_height),
-        canvas_origin=(left, top) if lyric_box is None else None, padding=padding,
+        canvas_origin=(left, top) if lyric_box is None else None, padding=padding, font_directory=font_directory,
     )
     if not subtitles:
         return [f"{video_filter}[picture]"]
@@ -1272,13 +1306,15 @@ def _caption_layer(subtitles, width, height, duration, blur, grain):
     return ",".join(layer)
 
 
-def _mixed_caption_filters(video_filter, words, duration, settings, width, height):
+def _mixed_caption_filters(video_filter, words, duration, settings, width, height, *, font_directory=None):
     lyric_box = settings.get("lyricBox")
     overrides = [word.get("styleOverride", {}) for word in words]
     blur = max(override.get("textBlur", settings.get("textBlur", 0)) for override in overrides)
     grain = any(override.get("textGrain", settings.get("textGrain", 0)) for override in overrides)
     if lyric_box is None and not blur and not grain:
-        subtitles = _mixed_subtitle_layers(words, duration, settings, width, height).get((0, 0))
+        subtitles = _mixed_subtitle_layers(
+            words, duration, settings, width, height, font_directory=font_directory,
+        ).get((0, 0))
         return [f"{video_filter},{subtitles}[picture]" if subtitles else f"{video_filter}[picture]"]
 
     left, top, box_width, box_height = _caption_box(lyric_box, width, height, blur=blur)
@@ -1287,7 +1323,7 @@ def _mixed_caption_filters(video_filter, words, duration, settings, width, heigh
     padding = min(max(10, math.ceil(3 * blur_limit) + 6), (short_side - 2) // 4) if lyric_box is not None else 0
     subtitles = _mixed_subtitle_layers(
         words, duration, settings, width, height, canvas=(box_width, box_height),
-        canvas_origin=(left, top) if lyric_box is None else None, padding=padding,
+        canvas_origin=(left, top) if lyric_box is None else None, padding=padding, font_directory=font_directory,
     )
     if not subtitles:
         return [f"{video_filter}[picture]"]
@@ -1314,6 +1350,48 @@ def _gap_frame_expression(gaps):
     return f"if(lt(n,{gaps[split][0]}),{left},{right})"
 
 
+def _write_caption_manifest(manifest, frames, target_frames, width, height):
+    if not isinstance(frames, list) or not 1 <= len(frames) <= target_frames:
+        raise ValueError("Send at least the first preview caption frame for this export.")
+    states = []
+    previous = -1
+    signature = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    dimensions = width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    # A single alpha-enabled, 8-bit PNG is expected per state.
+    expected_header = signature + dimensions + b"\x08\x06"
+    for state in frames:
+        if not isinstance(state, (list, tuple)) or len(state) != 2:
+            raise ValueError("Each preview caption state needs a frame number and an image.")
+        frame, filename = state
+        if (type(frame) is not int or not previous < frame < target_frames
+                or (previous == -1 and frame != 0)):
+            raise ValueError("Preview caption frames must start at zero and increase within the export.")
+        if not isinstance(filename, (str, Path)):
+            raise ValueError("Choose a local PNG image for each preview caption frame.")
+        source = Path(filename)
+        if not source.is_absolute() or source.suffix.lower() != ".png":
+            raise ValueError("Choose a local PNG image for each preview caption frame.")
+        source = _local_path(source)
+        with source.open("rb") as file:
+            if file.read(len(expected_header)) != expected_header:
+                raise ValueError("Preview caption images must be RGBA PNGs at the export frame size.")
+        path = source.as_posix()
+        if "\r" in path or "\n" in path:
+            raise ValueError("Preview caption image paths cannot contain newlines.")
+        quoted = path.replace("'", "'\\''")
+        # Measure each absolute position once so concat's microsecond clock cannot accumulate rounding errors.
+        timestamp = (frame * 1_000_000 + FPS // 2) // FPS
+        states.append((timestamp, quoted))
+        previous = frame
+
+    end = (target_frames * 1_000_000 + FPS // 2) // FPS
+    lines = ["ffconcat version 1.0"]
+    for (timestamp, path), (following, _) in pairwise([*states, (end, None)]):
+        seconds, microseconds = divmod(following - timestamp, 1_000_000)
+        lines.extend((f"file '{path}'", f"option framerate {FPS}", f"duration {seconds}.{microseconds:06d}"))
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
 def render_video(
     audio: Path,
     audio_start: float,
@@ -1322,12 +1400,15 @@ def render_video(
     words: list[dict],
     settings: dict,
     output: Path,
+    *,
+    caption_frames: list | None = None,
 ) -> None:
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("The excerpt needs a positive duration.")
     target_frames = _frame_count(duration)
     if not cuts or target_frames < 1:
         raise ValueError("Add at least one cut covering the excerpt.")
+    audio_duration = duration
     duration = target_frames / FPS
     width, height = _DIMENSIONS[settings["aspect"]]
     fill = settings["framing"] == "fill"
@@ -1400,20 +1481,40 @@ def render_video(
             # Keep the same effect clock and match drawbox's black to the output color range.
             video_filter += (",scale=iw:ih:out_range=tv,"
                              f"drawbox=color=black:t=fill:enable='{_gap_frame_expression(gaps)}'")
-    filters.extend(_caption_filters(video_filter, words, duration, settings, width, height))
-    filters.append(
-        f"[{media_inputs}:a:0]aresample=48000:async=1:first_pts=0,"
-        f"apad,atrim=duration={duration:.9f}[sound]"
-    )
-    command.extend([
-        "-/filter_complex", "pipe:0", "-map", "[picture]", "-map", "[sound]",
-        "-map_metadata", "-1", "-map_chapters", "-1",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads:v", "4",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-        "-fps_mode", "passthrough", "-t", f"{duration:.9f}", "-movflags", "+faststart",
-        "-f", "mp4", str(Path(output).resolve()),
-    ])
-    progress = _run(command, ";\n".join(filters).encode("utf-8"))
+    # A rounded-up picture can outlast Out. Fill that tail with silence rather than the next beat.
+    trim_source = f"atrim=end={audio_duration:.9f}," if audio_duration < duration else ""
+    audio_filter = (f"[{media_inputs}:a:0]{trim_source}aresample=48000:async=1:first_pts=0,"
+                    f"apad,atrim=duration={duration:.9f}[sound]")
+    output = Path(output).resolve()
+    with ExitStack() as resources:
+        font_directory = None
+        if caption_frames is None:
+            font_directory = resources.enter_context(_caption_font_directory(words, settings))
+            filters.extend(_caption_filters(
+                video_filter, words, duration, settings, width, height, font_directory=font_directory,
+            ))
+        else:
+            folder = resources.enter_context(TemporaryDirectory(prefix="preview-captions-", dir=output.parent))
+            manifest = Path(folder) / "captions.ffconcat"
+            _write_caption_manifest(manifest, caption_frames, target_frames, width, height)
+            command.extend([
+                "-protocol_whitelist", "file", "-threads", "2", "-f", "concat", "-safe", "0", "-i", str(manifest),
+            ])
+            filters.extend((
+                f"{video_filter}[footage]",
+                f"[footage][{media_inputs + 1}:v:0]overlay=format=yuv420:alpha=straight:"
+                "eof_action=repeat:repeatlast=1[picture]",
+            ))
+        filters.append(audio_filter)
+        command.extend([
+            "-/filter_complex", "pipe:0", "-map", "[picture]", "-map", "[sound]",
+            "-map_metadata", "-1", "-map_chapters", "-1",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads:v", "4",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-fps_mode", "passthrough", "-t", f"{duration:.9f}", "-movflags", "+faststart",
+            "-f", "mp4", str(output),
+        ])
+        progress = _run(command, ";\n".join(filters).encode("utf-8"), cwd=font_directory)
     counts = re.findall(rb"(?m)^frame=(\d+)\r?$", progress)
     if not counts or int(counts[-1]) != target_frames:
         raise RuntimeError("The export is missing picture frames. Check that each clip plays at its selected source in-point.")

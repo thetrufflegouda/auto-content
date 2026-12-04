@@ -17,7 +17,7 @@ The editor keeps the active draft and its other versions in Data and reopens the
 
 When you close with unsaved project changes, choose Save Project, Don't Save, or Cancel. Don't Save leaves the local recovery draft available.
 
-Export MP4 opens Save As to set the filename and folder. Batch exports go to Data\outputs. Close the app before copying the entire portable folder to another PC. Media inside the folder follows it. Copy external songs and footage separately and relink the originals if their paths change. Install any fonts used by your looks on the destination PC.
+Export MP4 opens Save As to set the filename and folder. Batch Export asks for an output folder. Close the app before copying the entire portable folder to another PC. Media inside the folder follows it. Copy external songs and footage separately and relink the originals if their paths change. Install any fonts used by your looks on the destination PC.
 
 For an update, extract the new ZIP to a fresh folder. Close the old editor and copy Data into the new folder. If upgrading from a package that opened with a CMD file, copy its old data folder as Data and copy its models folder inside Data. You can reuse downloaded media-tools and native-tools by copying them inside the new App folder. Keep media inside the portable folder at the same relative paths, or relink after opening.
 

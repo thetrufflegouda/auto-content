@@ -1,6 +1,27 @@
+import { clipFPS, clipFrame, editClipPlan } from "./clip-edits.js";
+
 const timeTolerance = 1e-8;
 
-export function planExcerptRelocation({ current, next, duration, cuts, words, coverage }) {
+function relocatePicture({ start, cuts }, current, offset, duration) {
+  const indices = cuts.flatMap((cut, index) => cut.file !== null &&
+    start + cut.start < current.end - timeTolerance && start + cut.end > current.start + timeTolerance
+    ? [index] : []);
+  const frames = clipFrame(offset);
+  if (!indices.length || !frames) return { cutStart: start, cuts };
+
+  const first = indices[0];
+  const last = indices.at(-1);
+  if (clipFrame(cuts[first].start) + frames < 0 ||
+      start + (clipFrame(cuts[last].end) + frames) / clipFPS > duration + timeTolerance) {
+    throw new RangeError("The moved clips must stay inside the song.");
+  }
+  const moved = editClipPlan(cuts, undefined, { type: "move", index: first, indices }, offset);
+  // The clip move can find a nearby opening for a drag. The excerpt must use its requested offset.
+  if (moved.movement !== frames) throw new RangeError("The moved excerpt would overlap other clips.");
+  return { cutStart: start, cuts: moved.plan };
+}
+
+export function planExcerptRelocation({ current, next, duration, picture, cuts, words, coverage }) {
   const offset = next.start - current.start;
   const before = [];
   const after = [];
@@ -30,6 +51,7 @@ export function planExcerptRelocation({ current, next, duration, cuts, words, co
   }
   return {
     before, after, coverage: movedCoverage,
-    picture: cuts?.length ? { cutStart: next.start, cuts } : null,
+    picture: picture?.cuts.length ? relocatePicture(picture, current, offset, duration)
+      : cuts?.length ? { cutStart: next.start, cuts } : null,
   };
 }

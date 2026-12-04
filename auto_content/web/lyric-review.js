@@ -1,5 +1,5 @@
 import { captionWordText, groupLyricPhrases, lyricLineNumbers, planLyricJoin, planLyricLineAssignment, planLyricLineEdits, planLyricSelectionGrouping } from "./lyric-phrases.js";
-import { clipFPS } from "./clip-edits.js";
+import { clipFPS, findPasteStart } from "./clip-edits.js";
 
 const $ = (id) => document.getElementById(id);
 const wordInputs = (row) => row.querySelectorAll("input:not(.word-line)");
@@ -307,28 +307,36 @@ export function createLyricReview({
     return groupLyricPhrases(readTimedWords(), duration, aspect, (text) => captionWordText(text, letterCase));
   }
 
-  function copySelection(ids) {
+  function copySelection(ids, { relative = false } = {}) {
     const selected = new Set(ids);
-    return lyricPhrases().flatMap((phrase, line) => phrase.flatMap(({ source: { id, ...word } }) =>
+    const words = lyricPhrases().flatMap((phrase, line) => phrase.flatMap(({ source: { id, ...word } }) =>
       selected.has(id) ? [{ ...word, line }] : []));
+    if (!relative || !words.length) return words;
+    const start = words.reduce((first, word) => Math.min(first, word.start), Infinity);
+    return structuredClone(words).map((word) => ({ ...word, start: word.start - start, end: word.end - start }));
   }
 
-  function insertGroup(words, time) {
+  function insertGroup(words, time, { label = "Insert saved lyrics", nextGap = false } = {}) {
     const range = getRange();
     if (!range?.placed || !Number.isFinite(time)) throw new Error("Set In and Out and move the playhead to insert lyrics.");
     const epsilon = 1e-7;
-    const start = Math.max(time, range.start);
-    const end = start + Math.max(...words.map((word) => word.end));
-    if (time < range.start - epsilon || end > range.end + epsilon) {
+    const length = Math.max(...words.map((word) => word.end));
+    const occupied = lyricPhrases().map((phrase) => ({
+      start: phrase[0].start, end: Math.max(...phrase.map((word) => word.end)),
+    }));
+    const earliest = Math.max(time, range.start);
+    const start = nextGap ? findPasteStart(earliest, length, occupied, range.end) : earliest;
+    if (start === null) throw new Error("There is not enough empty space after the playhead to paste these lyrics.");
+    const end = start + length;
+    if (!nextGap && (time < range.start - epsilon || end > range.end + epsilon)) {
       throw new Error("Move the lyrics so the whole group fits between In and Out.");
     }
-    if (lyricPhrases().some((phrase) => phrase[0].start < end - epsilon &&
-      phrase.some((word) => word.end > start + epsilon))) {
+    if (!nextGap && occupied.some((span) => span.start < end - epsilon && span.end > start + epsilon)) {
       throw new Error("The saved lyrics overlap existing lyrics. Choose an empty part of the timeline.");
     }
     insertTimedWords(words.map((word) => ({
       ...word, start: start + word.start, end: Math.min(range.end, start + word.end),
-    })), "Insert saved lyrics", true);
+    })), label, true);
     seek(start);
   }
 
@@ -697,9 +705,11 @@ export function createLyricReview({
     if (next) next.row.before(row);
     entry.value = "";
     onChange();
-    selectWord(row.dataset.timingId);
-    seek(start);
+    selectWord(row.dataset.timingId, false);
+    seek(values(row).end);
     showWordNotice("Added at " + Number(start.toFixed(3)) + " s.");
+    entry.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest", inline: "nearest" });
     recordEdit("Add lyric", before);
   }
 
@@ -730,7 +740,7 @@ export function createLyricReview({
     }
   });
   body.addEventListener("keydown", (event) => {
-    if (event.key !== "Delete" || event.defaultPrevented || event.repeat || event.isComposing
+    if ((event.key !== "Delete" && event.key !== "Backspace") || event.defaultPrevented || event.repeat || event.isComposing
       || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.target.isContentEditable || event.target.closest("input, textarea, select")) return;
     const id = event.target.closest("tr")?.dataset.timingId;

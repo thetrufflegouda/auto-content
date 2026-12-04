@@ -26,10 +26,11 @@ _STREAM_FIELDS = (
 _PROBE = ["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "V:0"]
 
 
-def _video_stream(path: Path, *, include_frame_rates: bool = False) -> dict:
+def _video_stream(path: Path, *, include_frame_rates: bool = False, require_single_track: bool = False) -> dict:
     fields = _STREAM_FIELDS + (",r_frame_rate,avg_frame_rate" if include_frame_rates else "")
+    probe = [*_PROBE[:-1], "V"] if require_single_track else _PROBE
     result = json.loads(_run([
-        *_PROBE, "-show_entries", f"format=format_name,start_time:stream={fields}:stream_side_data:stream_tags=rotate",
+        *probe, "-show_entries", f"format=format_name,start_time:stream={fields}:stream_side_data:stream_tags=rotate",
         "-of", "json", str(path),
     ]))
     container = result["format"]
@@ -54,6 +55,26 @@ def _compatible(stream: dict, duration: float) -> bool:
         and 0 < int(stream["nb_frames"]) <= _MAX_VIDEO_PACKETS
         and 0 < duration <= 30 * 60 and float(stream["duration"]) == duration
     )
+
+
+def can_play_original(source: Path, duration: float) -> bool:
+    """Use browser decoding for small, zero-based AVC clips with a known source clock."""
+    if source.suffix.lower() not in _MOV_SUFFIXES:
+        return False
+    try:
+        if source.stat().st_size > _MAX_SOURCE_BYTES:
+            return False
+        stream = _video_stream(source, include_frame_rates=True, require_single_track=True)
+        if not _compatible(stream, duration):
+            return False
+        rate = Fraction(stream["avg_frame_rate"])
+        time_base = Fraction(stream["time_base"])
+        if rate <= 0 or time_base <= 0 or rate != Fraction(stream["r_frame_rate"]):
+            return False
+        frame_ticks = 1 / (rate * time_base)
+        return frame_ticks.denominator == 1 and int(stream["nb_frames"]) * frame_ticks == int(stream["duration_ts"])
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, ZeroDivisionError):
+        return False
 
 
 def _packet_timeline(path: Path, stream: dict) -> list[tuple[int, int, bool]]:
