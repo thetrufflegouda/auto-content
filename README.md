@@ -1,0 +1,30 @@
+# Auto Content
+
+## Install
+
+Download the package for your computer from the [latest release](https://github.com/thetrufflegouda/auto-content/releases/latest).
+
+- **Windows x64.** Extract the whole ZIP to a writable folder and open **Auto Content.exe** beside the **App** folder. First launch downloads and verifies the media and analysis dependencies. Install the Microsoft Edge WebView2 Evergreen Runtime and x64 Microsoft Visual C++ Redistributable if prompted. The ZIP includes the Auto Lyric Generator model.
+- **macOS 14 or later.** In **Apple menu → About This Mac**, check whether you have an Apple chip or an Intel processor. Open the matching installer and then open **Auto Content** from **Applications**. The app offers to download the transcription model when you need it.
+
+After setup, editing, transcription, and export run locally. To update on Windows, close the app, extract the new ZIP into a fresh folder, and copy **Data** from the previous folder. On macOS, run the new installer. The app keeps its local data under `~/Library/Application Support/Auto Content`.
+
+## Make a lyric video
+
+1. Choose **New project → Lyric Video**. Add a song, pick footage, and mark **In** and **Out** on the waveform. Choose **Create 8 versions**.
+2. Double-click a card in **Versions** to open that edit. All versions share the song range and lyric timing. Each version has its own cuts, look, and Clips library. Choose **Add version** to make another batch from different footage.
+3. Use **Lyrics** to correct words and timing. Drag word edges on the timeline, or choose **Paste Lyrics** to supply your text. **Draw lines** lets you mark lines by hand. In **Record placement**, hold **T** for the length of each word and release it before the next one.
+4. Under **Style**, choose **Browse Styles** to apply a look. Use **Edit lyric box** to position it, or **Reset box** to center it. Right-click a word and choose **Separate style** to adjust it individually.
+
+## Edit a basic video
+
+1. Choose **New project → Basic Video**. Add a video or a voiceover under **Main Audio/Video**, or drag footage from **Clips** onto **Main Video** and **B-roll**. B-roll covers Main Video while its audio plays through. Right-click a B-roll clip to unmute its own sound.
+2. Choose **Transcribe** to caption the dedicated voiceover or Main Video audio. Captions from Main Video follow its edits. For a synced screen recording, right-click a clip on **B-roll** and choose **Make cutaways**. Review the editable pieces on the timeline. The app uses speech cues and picture changes to choose where the main camera comes back.
+3. To generate B-roll from separate clips, use **Add section** at the playhead. Put footage or selects in the matching Clips categories, then choose **Generate B-roll**. For a shorter excerpt of a source clip, open it in **Clip View**, mark source In and Out, and choose **Add select**.
+4. Focus the timeline and press **Alt+Delete** on Windows or **Option+Delete** on Mac to close selected Main Video gaps. This also shifts B-roll and linked captions. Ordinary **Delete** leaves a gap.
+
+## Edit, save, and export
+
+- Press **Space** to play or pause. Scroll over the timeline to zoom. Hold **Shift** while scrolling to pan. Use **1** for Move, **2** for Roll, **3** for Slip, **4** for Slide, and **5** to split.
+- Use **Save project** to save an `.acproject` with its edits and linked media paths. If clips move, use **Link Media** to locate them.
+- Choose **Export MP4** to save the active edit, or **Batch Export** to select multiple versions. The editor exports the marked range. Use the vertical preview guides to check where platform controls may cover captions.
