@@ -1,5 +1,7 @@
 # Auto Content
 
+[![Download for Windows](docs/downloads/windows.svg)](https://github.com/thetrufflegouda/auto-content/releases/latest/download/Auto-Content-Windows-x64-Portable.zip) [![Mac · Apple Silicon](docs/downloads/mac-apple-silicon.svg)](https://github.com/thetrufflegouda/auto-content/releases/latest/download/Auto-Content-macOS-arm64.pkg) [![Mac · Intel](docs/downloads/mac-intel.svg)](https://github.com/thetrufflegouda/auto-content/releases/latest/download/Auto-Content-macOS-x86_64.pkg)
+
 ## Install
 
 Download the package for your computer from the [latest release](https://github.com/thetrufflegouda/auto-content/releases/latest).
