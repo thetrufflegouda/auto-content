@@ -23,7 +23,7 @@ After setup, editing, transcription, and export run locally. To update on Window
 1. Choose **New project → Basic Video**. Add a video or a voiceover under **Main Audio/Video**, or drag footage from **Clips** onto **Main Video** and **B-roll**. B-roll covers Main Video while its audio plays through. Right-click a B-roll clip to unmute its own sound.
 2. Choose **Transcribe** to caption the dedicated voiceover or Main Video audio. Captions from Main Video follow its edits. For a synced screen recording, right-click a clip on **B-roll** and choose **Make cutaways**. Review the editable pieces on the timeline. The app uses speech cues and picture changes to choose where the main camera comes back.
 3. To generate B-roll from separate clips, use **Add section** at the playhead. Put footage or selects in the matching Clips categories, then choose **Generate B-roll**. For a shorter excerpt of a source clip, open it in **Clip View**, mark source In and Out, and choose **Add select**.
-4. Focus the timeline and press **Alt+Delete** on Windows or **Option+Delete** on Mac to close selected Main Video gaps. This also shifts B-roll and linked captions. Ordinary **Delete** leaves a gap.
+4. Focus the timeline and press **Alt+Delete** on Windows or **Option+Delete** on Mac to ripple delete. This also shifts B-roll and linked captions. Ordinary **Delete** leaves a gap.
 
 ## Edit, save, and export
 
