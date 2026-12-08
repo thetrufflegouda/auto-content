@@ -2,6 +2,14 @@
 
 [![Download for Windows](docs/downloads/windows.svg)](https://github.com/thetrufflegouda/auto-content/releases/latest/download/Auto-Content-Windows-x64-Portable.zip) [![Mac · Apple Silicon](docs/downloads/mac-apple-silicon.svg)](https://github.com/thetrufflegouda/auto-content/releases/latest/download/Auto-Content-macOS-arm64.pkg) [![Mac · Intel](docs/downloads/mac-intel.svg)](https://github.com/thetrufflegouda/auto-content/releases/latest/download/Auto-Content-macOS-x86_64.pkg)
 
+## Screenshots
+
+![Lyric Video editor with eight generated versions, a vertical lyric preview, and the footage, waveform, and lyric tracks](docs/screenshots/editor.png)
+
+### Editor skins
+
+![The same editor in Paper, Graphite, Olive and Coral, Safari, and Blush](docs/screenshots/skins.png)
+
 ## Install
 
 Download the package for your computer from the [latest release](https://github.com/thetrufflegouda/auto-content/releases/latest).
@@ -18,12 +26,16 @@ After setup, editing, transcription, and export run locally. To update on Window
 3. Use **Lyrics** to correct words and timing. Drag word edges on the timeline, or choose **Paste Lyrics** to supply your text. **Draw lines** lets you mark lines by hand. In **Record placement**, hold **T** for the length of each word and release it before the next one.
 4. Under **Style**, choose **Browse Styles** to apply a look. Use **Edit lyric box** to position it, or **Reset box** to center it. Right-click a word and choose **Separate style** to adjust it individually.
 
+![Browse Styles showing built-in looks and their lyric previews](docs/screenshots/styles.png)
+
 ## Edit a basic video
 
 1. Choose **New project → Basic Video**. Add a video or a voiceover under **Main Audio/Video**, or drag footage from **Clips** onto **Main Video** and **B-roll**. B-roll covers Main Video while its audio plays through. Right-click a B-roll clip to unmute its own sound.
 2. Choose **Transcribe** to caption the dedicated voiceover or Main Video audio. Captions from Main Video follow its edits. For a synced screen recording, right-click a clip on **B-roll** and choose **Make cutaways**. Review the editable pieces on the timeline. The app uses speech cues and picture changes to choose where the main camera comes back.
 3. To generate B-roll from separate clips, use **Add section** at the playhead. Put footage or selects in the matching Clips categories, then choose **Generate B-roll**. For a shorter excerpt of a source clip, open it in **Clip View**, mark source In and Out, and choose **Add select**.
 4. Focus the timeline and press **Alt+Delete** on Windows or **Option+Delete** on Mac to ripple delete. This also shifts B-roll and linked captions. Ordinary **Delete** leaves a gap.
+
+![Basic Video project showing separate Main Video, B-roll, Main Audio, Captions, and Music Bed tracks](docs/screenshots/basic-video.png)
 
 ## Edit, save, and export
 
