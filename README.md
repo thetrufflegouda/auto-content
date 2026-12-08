@@ -35,7 +35,7 @@ After setup, editing, transcription, and export run locally. To update on Window
 3. To generate B-roll from separate clips, use **Add section** at the playhead. Put footage or selects in the matching Clips categories, then choose **Generate B-roll**. For a shorter excerpt of a source clip, open it in **Clip View**, mark source In and Out, and choose **Add select**.
 4. Focus the timeline and press **Alt+Delete** on Windows or **Option+Delete** on Mac to ripple delete. This also shifts B-roll and linked captions. Ordinary **Delete** leaves a gap.
 
-![Basic Video project showing separate Main Video, B-roll, Main Audio, Captions, and Music Bed tracks](docs/screenshots/basic-video.png)
+![Basic Video with Dunes, Coast, and City clip categories, two Coast selects, the labeled Coast section marker, and six generated B-roll cuts above the captions track](docs/screenshots/basic-video.png)
 
 ## Edit, save, and export
 
